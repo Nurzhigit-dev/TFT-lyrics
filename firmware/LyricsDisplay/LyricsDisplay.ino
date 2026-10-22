@@ -1,18 +1,21 @@
 // ============================================================================
 //  Lyrics Display - ESP32-S3 + 2.8" ST7789 (GMT028-05)
 //
-//  Shows synced song lyrics sent by the PC app (pc/lyrics_bridge.py) over USB.
-//  Settings for your wiring / screen are in config.h.
+//  Shows synced song lyrics sent by the PC app (pc/start.bat) over USB.
+//  Wiring and hardware: config.h. Everything else is set in the control panel
+//  the PC app serves at http://localhost:8765 (the ESP32 remembers it).
 //
 //  Arduino IDE: Board "ESP32S3 Dev Module", USB CDC On Boot "Enabled".
 //  Libraries:   LovyanGFX, ArduinoJson (Library Manager).
+//  Protocol:    see pc/lyricsdisplay/device.py.
 // ============================================================================
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include "config.h"
 #include "model.h"
 #include "ui.h"
 
-#define FW_VERSION 1
+#define FW_VERSION 2
 
 // ---- Serial links -------------------------------------------------------------
 // We listen on the native USB port AND on UART0 (the "COM"/CH340 port that some
@@ -47,31 +50,22 @@ void sendLine(const char* s) {
 
 // ---- State -------------------------------------------------------------------------
 Mode mode = Mode::Boot;
+Override over = Override::Auto;
 Track track;
 std::vector<Line> pending;          // lyric lines being received
 uint32_t pendingId = 0;
 LyrState pendingState = LyrState::Loading;
 PlayClock clk;
+WallClock wall;
 bool seekJump = false;
+bool pcIdle = true;                 // the PC says nothing is playing
+bool everConnected = false;
+uint32_t bootAt = 0, lastMsgAt = 0, lastNeedAt = 0, testUntil = 0, saveAt = 0;
+bool bgFresh = false;               // the background belongs to this song (not the previous one)
+uint32_t bgStaleAt = 0;
+Preferences prefs;
 
-uint32_t bootAt = 0, lastMsgAt = 0, lastNeedAt = 0;
-bool connected = false;
-char idleClock[16] = "", idleDate[64] = "";
-
-bool dirtyAll = true, dirtyHeader = false, dirtyLyrics = false, dirtyFooter = false;
-uint32_t lastHeaderAt = 0, lastDotsAt = 0, footerKey = 0;
-
-Mode bootNext = Mode::Wait;
-
-void setMode(Mode m) {
-  if (mode == Mode::Boot) {  // keep the colour test up for its full time
-    bootNext = m;
-    return;
-  }
-  if (m == mode) return;
-  mode = m;
-  dirtyAll = true;
-}
+struct ImgRx { uint32_t id = 0; size_t got = 0; } artRx, bgRx;
 
 // ---- Helpers -------------------------------------------------------------------------
 LyrState parseState(const char* s) {
@@ -109,20 +103,96 @@ size_t b64decode(const char* in, uint8_t* out, size_t maxOut) {
 }
 
 void resetMarquees() {
-  ui::mqTitle.textW = ui::textW(&ui::fTitle, track.title.c_str());
-  ui::mqArtist.textW = ui::textW(&ui::fSmall, track.artist.c_str());
+  ui::mqTitle.textW = gfx::textW(&gfx::fTitle, track.title.c_str());
+  ui::mqArtist.textW = gfx::textW(&gfx::fSmall, track.artist.c_str());
   ui::mqTitle.t0 = ui::mqArtist.t0 = millis();
 }
 
-// ---- Protocol (one JSON object per line, see pc/lyrics_bridge.py) --------------------
+bool connected() { return everConnected && millis() - lastMsgAt < 6000; }
+
+const char* overrideName() {
+  return over == Override::Clock ? "clock" : over == Override::Off ? "off" : over == Override::Test ? "test" : "auto";
+}
+
+void reportScreen() {
+  char s[48];
+  snprintf(s, sizeof s, "{\"t\":\"screen\",\"s\":\"%s\"}", overrideName());
+  sendLine(s);
+}
+
+// ---- Settings (saved in flash) ----------------------------------------------------
+void loadSettings() {
+  prefs.begin("lyrics", true);
+  Settings s;
+  if (prefs.getBytesLength("cfg") == sizeof(Settings)) {
+    prefs.getBytes("cfg", &s, sizeof s);
+    if (s.magic == Settings().magic && s.version == Settings().version) ui::cfg = s;
+  }
+  prefs.end();
+  if (ui::cfg.rotation != 1 && ui::cfg.rotation != 3) ui::cfg.rotation = TFT_ROTATION;
+}
+
+void saveSettings() {
+  prefs.begin("lyrics", false);
+  prefs.putBytes("cfg", &ui::cfg, sizeof ui::cfg);
+  prefs.end();
+}
+
+void relayoutTrack() {
+  if (!track.lines.empty()) {
+    ui::layout(track);
+    ui::jumpTo(track, lineIndexAt(track.lines, clk.now() + LYRICS_LEAD_MS));
+  }
+  resetMarquees();
+}
+
+// ---- Protocol (one JSON object per line, see pc/lyricsdisplay/device.py) --------------
+void onCfg(JsonDocument& d) {
+  Settings& c = ui::cfg;
+  const Settings old = c;
+  auto str = [&](const char* key, const char* a, uint8_t& field) {   // "a" -> 1, anything else -> 0
+    const char* v = d[key];
+    if (v) field = !strcmp(v, a) ? 1 : 0;
+  };
+  auto num = [&](const char* key, uint8_t& field) {
+    if (d[key].is<int>()) field = (uint8_t)d[key].as<int>();
+  };
+  if (const char* th = d["theme"]) c.theme = !strcmp(th, "gradient") ? 1 : !strcmp(th, "black") ? 2 : 0;
+  str("layout", "lyrics", c.layout);
+  str("size", "large", c.size);
+  str("align", "left", c.align);
+  str("idle", "off", c.idle);
+  num("karaoke", c.karaoke);
+  num("inv", c.invert);
+  num("bgr", c.bgr);
+  num("h24", c.clock24);
+  num("btn", c.button);
+  num("rot", c.rotation);
+  if (c.rotation != 1 && c.rotation != 3) c.rotation = old.rotation;
+
+  if (c.rotation != old.rotation) gfx::lcd.setRotation(c.rotation);
+  if (c.invert != old.invert) gfx::lcd.invertDisplay(c.invert);
+  if (c.bgr != old.bgr) gfx::lcd.setBgr(c.bgr);
+  ui::computeMetrics();
+  if (c.layout != old.layout || c.size != old.size || c.align != old.align) relayoutTrack();
+  ui::invalidate();
+  if (memcmp(&old, &c, sizeof c)) saveAt = millis() + 1500;   // flash is written once things settle
+}
+
 void onTrack(JsonDocument& d) {
   uint32_t id = d["id"] | 0u;
   LyrState st = parseState(d["st"] | "load");
   bool newSong = id != track.id;
   if (newSong) {
+    uint32_t keep = track.accent;  // keep the colours until the new cover arrives
     track = Track();
     track.id = id;
+    track.accent = keep;
     ui::hasArt = false;
+    artRx = ImgRx();
+    bgRx = ImgRx();
+    bgFresh = false;
+    bgStaleAt = millis() + 4000;
     ui::jumpTo(track, -1);
     clk.baseMs = 0;  // new song starts at 0:00 until the PC says otherwise
     clk.baseAt = millis();
@@ -132,7 +202,6 @@ void onTrack(JsonDocument& d) {
   track.durMs = d["dur"] | 0;
   const char* acc = d["acc"];
   if (acc) track.accent = strtoul(acc, nullptr, 16);
-  else if (newSong) track.accent = DEFAULT_ACCENT;
   clk.durMs = track.durMs;
 
   if (st == LyrState::Synced || st == LyrState::Plain) {
@@ -146,8 +215,8 @@ void onTrack(JsonDocument& d) {
     track.rows.clear();
   }
   resetMarquees();
-  setMode(Mode::Track);
-  dirtyAll = true;
+  if (newSong && ui::cfg.layout == 1 && !track.title.empty()) ui::showToast(track.title.c_str(), 2600, true);
+  ui::invalidate();
 }
 
 void onLines(JsonDocument& d) {
@@ -158,6 +227,7 @@ void onLines(JsonDocument& d) {
     Line L;
     L.ms = item[0] | 0;
     L.text = (const char*)(item[1] | "");
+    L.endMs = item[2] | L.ms;
     pending.push_back(std::move(L));
   }
 }
@@ -169,11 +239,11 @@ void onDone(JsonDocument& d) {
   if (id == pendingId && id == track.id && pending.size() == n) {
     track.lines.swap(pending);
     pending.clear();
+    pending.shrink_to_fit();
     track.state = pendingState;
     ui::layout(track);
-    int idx = lineIndexAt(track.lines, clk.now() + LYRICS_LEAD_MS);
-    ui::jumpTo(track, idx);
-    dirtyLyrics = true;
+    ui::jumpTo(track, lineIndexAt(track.lines, clk.now() + LYRICS_LEAD_MS));
+    ui::invalidate();
     snprintf(reply, sizeof reply, "{\"t\":\"ok\",\"id\":%lu,\"n\":%u}", (unsigned long)id, (unsigned)n);
   } else {
     snprintf(reply, sizeof reply, "{\"t\":\"nak\",\"id\":%lu,\"got\":%u}", (unsigned long)id, (unsigned)pending.size());
@@ -181,21 +251,41 @@ void onDone(JsonDocument& d) {
   sendLine(reply);
 }
 
-void onArt(JsonDocument& d) {
-  if ((d["id"] | 0u) != track.id || (d["w"] | 0) != ui::ART || (d["h"] | 0) != ui::ART) return;
-  size_t n = b64decode(d["d"] | "", (uint8_t*)ui::artPix, sizeof(ui::artPix));
-  ui::hasArt = n == sizeof(ui::artPix);
-  dirtyHeader = true;
-  const char* acc = d["acc"];
-  if (acc) {  // accent colour picked from the cover: re-tint the whole screen
+// Images arrive in pieces ("o" = byte offset) and only show once complete.
+void onImg(JsonDocument& d) {
+  uint32_t id = d["id"] | 0u;
+  const char* name = d["n"] | "";
+  const bool isArt = !strcmp(name, "art"), isBg = !strcmp(name, "bg");
+  const int w = d["w"] | 0, h = d["h"] | 0;
+  if (id != track.id || (!isArt && !isBg)) return;
+  if (isArt && (w != ui::ART_BIG || h != ui::ART_BIG)) return;
+  if (isBg && (w != gfx::BG_W || h != gfx::BG_H)) return;
+  uint8_t* buf = isArt ? (uint8_t*)ui::artBig : (uint8_t*)gfx::bgImg;
+  const size_t total = isArt ? sizeof(ui::artBig) : sizeof(gfx::bgImg);
+  ImgRx& rx = isArt ? artRx : bgRx;
+  size_t o = d["o"] | 0;
+  if (o == 0) { rx.id = id; rx.got = 0; }
+  if (rx.id != id || o != rx.got || o >= total) return;  // a piece went missing: the PC sends it all again
+  rx.got += b64decode(d["d"] | "", buf + o, total - o);
+  if (const char* acc = d["acc"]) {
     uint32_t a = strtoul(acc, nullptr, 16);
-    if (a != track.accent) { track.accent = a; dirtyAll = true; }
+    if (a != track.accent) { track.accent = a; ui::invalidate(); }
   }
+  if (rx.got < total) return;
+  rx = ImgRx();
+  if (isArt) {
+    ui::artReady();
+  } else {
+    gfx::unpackImage();
+    gfx::bgImgOk = true;
+    bgFresh = true;
+  }
+  ui::invalidate();
 }
 
 void onPos(JsonDocument& d) {
   uint32_t id = d["id"] | 0u;
-  if (id != track.id) {  // we don't know this song (e.g. we just rebooted): ask for it
+  if (id != track.id) {  // we don't know this song (e.g. we just restarted): ask for it
     if (millis() - lastNeedAt > 1500) {
       lastNeedAt = millis();
       char reply[48];
@@ -204,31 +294,42 @@ void onPos(JsonDocument& d) {
     }
     return;
   }
+  pcIdle = false;
   int32_t dur = d["dur"] | -1;
-  if (dur >= 0 && dur != track.durMs) {  // players often report the length a moment late
-    track.durMs = clk.durMs = dur;
-    dirtyFooter = true;
-  }
-  bool wasPlaying = clk.playing;
+  if (dur >= 0 && dur != track.durMs) track.durMs = clk.durMs = dur;  // players often report the length late
   if (clk.sync(d["ms"] | 0, (d["p"] | 0) != 0)) seekJump = true;
-  if (wasPlaying != clk.playing) dirtyLyrics = dirtyFooter = true;
-  setMode(Mode::Track);
 }
 
-void onIdle(JsonDocument& d) {
-  const char* c = d["clk"] | "";
-  const char* dt = d["date"] | "";
-  if (strcmp(c, idleClock) || strcmp(dt, idleDate)) {
-    strlcpy(idleClock, c, sizeof idleClock);
-    strlcpy(idleDate, dt, sizeof idleDate);
-    dirtyAll = true;
+void onTime(JsonDocument& d) {
+  wall.set(d["h"] | 0, d["m"] | 0, d["s"] | 0);
+  const char* date = d["date"] | "";
+  if (strcmp(date, wall.date)) {
+    strlcpy(wall.date, date, sizeof wall.date);
+    ui::iv.all = true;
   }
-  setMode(Mode::Idle);
+}
+
+void onScreen(JsonDocument& d) {
+  const char* s = d["s"] | "auto";
+  over = !strcmp(s, "clock") ? Override::Clock : !strcmp(s, "off") ? Override::Off
+       : !strcmp(s, "test") ? Override::Test : Override::Auto;
+  if (over == Override::Test) testUntil = millis() + 60000;
 }
 
 void sendHi() {
-  char s[80];
-  snprintf(s, sizeof s, "{\"t\":\"hi\",\"v\":%d,\"w\":%d,\"h\":%d}", FW_VERSION, ui::W, ui::H);
+  char s[120];
+  snprintf(s, sizeof s, "{\"t\":\"hi\",\"v\":%d,\"w\":%d,\"h\":%d,\"art\":%d,\"bgw\":%d,\"bgh\":%d,\"btn\":%d}", FW_VERSION,
+           gfx::W, gfx::H, ui::ART_BIG, gfx::BG_W, gfx::BG_H, PIN_BUTTON >= 0 ? 1 : 0);
+  sendLine(s);
+}
+
+void sendStatus() {
+  char s[220];
+  snprintf(s, sizeof s,
+           "{\"t\":\"st\",\"v\":%d,\"mode\":%d,\"scr\":\"%s\",\"id\":%lu,\"line\":%d,\"lines\":%u,\"pos\":%ld,"
+           "\"play\":%d,\"heap\":%u,\"up\":%lu}",
+           FW_VERSION, (int)mode, overrideName(), (unsigned long)track.id, ui::scroll.cur, (unsigned)track.lines.size(),
+           (long)clk.now(), clk.playing ? 1 : 0, (unsigned)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
   sendLine(s);
 }
 
@@ -238,19 +339,23 @@ void handleMessage(Link& L) {
   const char* t = doc["t"] | "";
   replyTo = L.s;
   lastMsgAt = millis();
-  connected = true;
+  everConnected = true;
   if (!strcmp(t, "pos")) onPos(doc);
   else if (!strcmp(t, "lines")) onLines(doc);
+  else if (!strcmp(t, "img")) onImg(doc);
   else if (!strcmp(t, "track")) onTrack(doc);
   else if (!strcmp(t, "done")) onDone(doc);
-  else if (!strcmp(t, "art")) onArt(doc);
-  else if (!strcmp(t, "idle")) onIdle(doc);
+  else if (!strcmp(t, "idle")) pcIdle = true;
+  else if (!strcmp(t, "time")) onTime(doc);
+  else if (!strcmp(t, "cfg")) onCfg(doc);
+  else if (!strcmp(t, "screen")) onScreen(doc);
+  else if (!strcmp(t, "toast")) ui::showToast(doc["m"] | "", doc["ms"] | 1800, mode == Mode::Track);
   else if (!strcmp(t, "hello")) sendHi();
-  else if (!strcmp(t, "q")) {
-    char s[160];
-    snprintf(s, sizeof s, "{\"t\":\"st\",\"mode\":%d,\"id\":%lu,\"line\":%d,\"lines\":%u,\"pos\":%ld,\"play\":%d,\"heap\":%u}",
-             (int)mode, (unsigned long)track.id, ui::scroll.cur, (unsigned)track.lines.size(), (long)clk.now(),
-             clk.playing ? 1 : 0, (unsigned)ESP.getFreeHeap());
+  else if (!strcmp(t, "q")) sendStatus();
+  else if (!strcmp(t, "reboot")) { Serial.flush(); delay(50); ESP.restart(); }
+  if (doc["k"].is<long>()) {     // "got it": the PC waits for this before sending more
+    char s[40];
+    snprintf(s, sizeof s, "{\"t\":\"k\",\"k\":%ld}", doc["k"].as<long>());
     sendLine(s);
   }
 }
@@ -267,75 +372,72 @@ void pollLinks() {
         L.buf.clear();
         L.overflow = false;
       } else if (c != '\r' && !L.overflow) {
-        if (L.buf.size() < 24000) L.buf.push_back((char)c);
+        if (L.buf.size() < 12000) L.buf.push_back((char)c);
         else L.overflow = true;
       }
     }
   }
 }
 
-// ---- Drawing the "now playing" screen ----------------------------------------------
-void renderTrack() {
-  const uint32_t now = millis();
-  const int32_t pos = clk.now();
-  const bool hasLines = (track.state == LyrState::Synced || track.state == LyrState::Plain) && !track.lines.empty();
+// ---- BOOT button: click / double-click / hold ---------------------------------------
+struct Button {
+  bool down = false, longFired = false;
+  uint32_t downAt = 0, upAt = 0, changedAt = 0;
+  uint8_t clicks = 0;
+} btn;
 
-  if (hasLines) {
-    int32_t t = pos + LYRICS_LEAD_MS;
-    int idx = lineIndexAt(track.lines, t);
-    int cur = ui::scroll.cur;
-    // Ignore tiny backwards jitter right after a line change.
-    if (!seekJump && idx < cur && cur < (int)track.lines.size() && track.lines[cur].ms - t < 900) idx = cur;
-    if (idx != cur) {
-      if (seekJump || abs(idx - cur) > 3) ui::jumpTo(track, idx);
-      else ui::animateTo(track, idx);
-      dirtyLyrics = true;
+void onButton(const char* a) {
+  if (!ui::cfg.button) return;
+  if (mode == Mode::Test) { over = Override::Auto; reportScreen(); return; }
+  if (!strcmp(a, "long")) {          // screen off / on - works without the PC too
+    over = over == Override::Off ? Override::Auto : Override::Off;
+    reportScreen();
+    return;
+  }
+  if (over == Override::Off) { over = Override::Auto; reportScreen(); return; }  // any click wakes it up
+  if (connected()) {
+    char m[40];
+    snprintf(m, sizeof m, "{\"t\":\"btn\",\"a\":\"%s\"}", a);
+    sendLine(m);
+  } else {
+    ui::showToast("The PC app isn't running", 2000, mode == Mode::Track);
+  }
+}
+
+void pollButton() {
+  if (PIN_BUTTON < 0) return;
+  const uint32_t now = millis();
+  const bool pressed = digitalRead(PIN_BUTTON) == LOW;
+  if (pressed != btn.down && now - btn.changedAt >= 25) {  // 25 ms debounce
+    btn.changedAt = now;
+    btn.down = pressed;
+    if (pressed) {
+      btn.downAt = now;
+      btn.longFired = false;
+    } else if (!btn.longFired) {
+      btn.clicks++;
+      btn.upAt = now;
     }
   }
-  seekJump = false;
-  if (ui::stepScroll()) dirtyLyrics = true;
+  if (btn.down && !btn.longFired && now - btn.downAt >= 700) {
+    btn.longFired = true;
+    btn.clicks = 0;
+    onButton("long");
+  }
+  if (!btn.down && btn.clicks && now - btn.upAt >= 320) {
+    onButton(btn.clicks >= 2 ? "double" : "click");
+    btn.clicks = 0;
+  }
+}
 
-  // Animated dots (loading, or an instrumental gap): redraw only a thin band.
-  int dotsY = -1;
-  if (track.state == LyrState::Loading) {
-    dotsY = ui::LYR_Y + ui::LYR_H / 2 + 18;
-  } else if (hasLines && ui::scroll.cur >= 0 && track.lines[ui::scroll.cur].nrows == 0 && !ui::scroll.running) {
-    const Line& L = track.lines[ui::scroll.cur];
-    dotsY = ui::LYR_Y + L.y - (int)lroundf(ui::scroll.top) + ui::ROW_H / 2;
-  }
-
-  // Header needs redrawing only while a long title scrolls.
-  if ((ui::mqTitle.active(ui::MQ_BOX) || ui::mqArtist.active(ui::MQ_BOX)) && now - lastHeaderAt >= 40) dirtyHeader = true;
-
-  // Footer: when the shown second or the progress bar pixel changes.
-  uint32_t key = (uint32_t)(pos / 1000) * 2 + (clk.playing ? 1 : 0);
-  if (track.durMs > 0) key ^= (uint32_t)((int64_t)pos * 240 / track.durMs) << 20;
-  if (key != footerKey) { footerKey = key; dirtyFooter = true; }
-
-  if (dirtyAll) {
-    ui::setTheme(track.accent);
-    dirtyHeader = dirtyLyrics = dirtyFooter = true;
-    dirtyAll = false;
-  }
-  if (dirtyHeader) {
-    lastHeaderAt = now;
-    ui::renderRegion(0, ui::HEADER_H, [](LGFX_Sprite& s, int oy, int sh) { ui::drawHeader(s, oy, sh, track); });
-    dirtyHeader = false;
-  }
-  if (dirtyLyrics) {
-    ui::renderRegion(ui::LYR_Y, ui::LYR_H, [pos](LGFX_Sprite& s, int oy, int sh) { ui::drawLyrics(s, oy, sh, track, pos, clk.playing); });
-    dirtyLyrics = false;
-    lastDotsAt = now;
-  } else if (dotsY >= 0 && now - lastDotsAt >= 33) {
-    lastDotsAt = now;
-    int y0 = max(ui::LYR_Y, dotsY - 12), y1 = min(ui::LYR_Y + ui::LYR_H, dotsY + 12);
-    if (y1 > y0)
-      ui::renderRegion(y0, y1 - y0, [pos](LGFX_Sprite& s, int oy, int sh) { ui::drawLyrics(s, oy, sh, track, pos, clk.playing); });
-  }
-  if (dirtyFooter) {
-    ui::renderRegion(ui::FOOT_Y, ui::FOOTER_H, [pos](LGFX_Sprite& s, int oy, int) { ui::drawFooter(s, oy, track, pos, clk.playing); });
-    dirtyFooter = false;
-  }
+// ---- What to show ----------------------------------------------------------------------
+Mode wantedMode() {
+  if (over == Override::Off) return Mode::Off;
+  if (over == Override::Test) return Mode::Test;
+  if (!connected()) return Mode::Wait;
+  if (over == Override::Clock) return Mode::Idle;
+  if (pcIdle || track.id == 0) return ui::cfg.idle == 1 ? Mode::Off : Mode::Idle;
+  return Mode::Track;
 }
 
 // ---- Arduino entry points -------------------------------------------------------------
@@ -351,42 +453,58 @@ void setup() {
   UART_LINK.setRxBufferSize(16384);
   UART_LINK.begin(LINK_BAUD);
   links[nLinks++].s = &UART_LINK;
+  if (PIN_BUTTON >= 0) pinMode(PIN_BUTTON, INPUT_PULLUP);
 
-  if (!ui::begin()) {
-    sendLine("{\"t\":\"log\",\"m\":\"display/font init failed (low memory?)\"}");
-  }
-  ui::drawBootScreen();
+  loadSettings();
+  ui::computeMetrics();
+  bool ok = ui::beginFonts();
+  ok &= gfx::begin(ui::cfg.rotation, ui::cfg.invert, ui::cfg.bgr);
+  if (!ok) sendLine("{\"t\":\"log\",\"m\":\"display/font init failed (low memory?)\"}");
+  ui::drawBootScreen(FW_VERSION);
   bootAt = millis();
   sendHi();
 }
 
 void loop() {
   pollLinks();
+  pollButton();
 
   const uint32_t now = millis();
-  if (mode == Mode::Boot) {
-    if (now - bootAt < 2500) return;
-    mode = connected ? bootNext : Mode::Wait;
-    dirtyAll = true;
+  if (saveAt && (int32_t)(now - saveAt) >= 0) { saveAt = 0; saveSettings(); }
+  if (over == Override::Test && (int32_t)(now - testUntil) >= 0) { over = Override::Auto; reportScreen(); }
+  if (!bgFresh && gfx::bgImgOk && track.id && (int32_t)(now - bgStaleAt) >= 0) {
+    gfx::bgImgOk = false;  // this song has no cover: don't keep the previous song's background
+    ui::invalidate();
   }
-  if (mode != Mode::Wait && now - lastMsgAt > 6000) setMode(Mode::Wait);
+  if (mode == Mode::Boot && now - bootAt < 900) return;
+
+  Mode m = wantedMode();
+  if (m != mode) {
+    mode = m;
+    ui::invalidate();
+  }
 
   static uint32_t lastFrame = 0;
   if (now - lastFrame < 15) return;  // ~60 fps cap
   lastFrame = now;
 
+  const bool full = ui::screenAll;
+  ui::screenAll = false;
   switch (mode) {
-    case Mode::Wait: {
-      static uint32_t lastAnim = 0;
-      if (dirtyAll) { ui::drawWaitScreen(true); dirtyAll = false; lastAnim = now; }
-      else if (now - lastAnim >= 50) { ui::drawWaitScreen(false); lastAnim = now; }
+    case Mode::Wait:
+      if (full || now - ui::lastWaitAnim >= 50) { ui::drawWaitScreen(full); ui::lastWaitAnim = now; }
       break;
-    }
+    case Mode::Off:
+      if (full) ui::drawOff();
+      break;
+    case Mode::Test:
+      if (full) ui::drawTestScreen();
+      break;
     case Mode::Idle:
-      if (dirtyAll) { ui::drawIdleScreen(idleClock, idleDate); dirtyAll = false; }
+      ui::renderIdle(wall, track);
       break;
     case Mode::Track:
-      renderTrack();
+      ui::renderTrack(track, clk, seekJump);
       break;
     default:
       break;

@@ -54,9 +54,10 @@ CLOCK_CHARSET = [ord(c) for c in " 0123456789:"]
 # name, ttf file, pixel size, charset
 FONTS = [
     ("font_lyrics", "NotoSans-SemiBold.ttf", 23, TEXT_CHARSET),
+    ("font_lyrics_l", "NotoSans-SemiBold.ttf", 29, TEXT_CHARSET),   # "Large" text size
     ("font_title", "NotoSans-SemiBold.ttf", 16, TEXT_CHARSET),
     ("font_small", "NotoSans-Medium.ttf", 13, TEXT_CHARSET),
-    ("font_clock", "NotoSans-Medium.ttf", 64, CLOCK_CHARSET),
+    ("font_clock", "NotoSans-Medium.ttf", 80, CLOCK_CHARSET),
 ]
 
 

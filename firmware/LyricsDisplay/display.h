@@ -47,4 +47,14 @@ class LGFX : public lgfx::LGFX_Device {
     }
     setPanel(&_panel);
   }
+
+  // Red/blue order can change at runtime (control panel): it lives in the MADCTL
+  // register, which setRotation() rewrites.
+  void setBgr(bool bgr) {
+    auto cfg = _panel.config();
+    if (cfg.rgb_order == bgr) return;
+    cfg.rgb_order = bgr;
+    _panel.config(cfg);
+    setRotation(getRotation());
+  }
 };

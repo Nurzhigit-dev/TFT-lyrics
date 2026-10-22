@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Lyrics Display</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="ambient" aria-hidden="true"><img id="ambA" alt=""><img id="ambB" alt=""></div>
+
+<header class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 32 24" width="30" height="22" aria-hidden="true"><rect x="1" y="1" width="30" height="22" rx="4" fill="none" stroke="currentColor" stroke-width="2"/><rect x="6" y="7" width="14" height="3" rx="1.5" fill="var(--accent)"/><rect x="6" y="13" width="20" height="3" rx="1.5" fill="currentColor" opacity=".45"/></svg>
+    <span>Lyrics Display</span>
+  </div>
+  <button class="device-chip" id="devChip" type="button" data-open-tab="device"><i class="dot"></i><span id="devText">Starting…</span></button>
+  <div class="seg seg--top" role="radiogroup" aria-label="What the screen shows" id="screenSeg">
+    <button type="button" role="radio" data-screen="auto">Lyrics</button>
+    <button type="button" role="radio" data-screen="clock">Clock</button>
+    <button type="button" role="radio" data-screen="off">Off</button>
+  </div>
+</header>
+
+<div class="offline" id="offline" hidden>The Lyrics Display app isn't running. Start <b>pc\start.bat</b> — this page reconnects by itself.</div>
+
+<main class="layout">
+  <section class="stage" aria-label="Now playing">
+    <div class="now">
+      <div class="cover-wrap"><img class="cover" id="cover" alt=""><div class="cover-empty" id="coverEmpty">
+        <svg viewBox="0 0 24 24" width="34" height="34" aria-hidden="true"><path d="M9 18V5l11-2v13" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="6.5" cy="18" r="2.5" fill="currentColor"/><circle cx="17.5" cy="16" r="2.5" fill="currentColor"/></svg>
+      </div></div>
+      <div class="meta">
+        <div class="eyebrow" id="appName">&nbsp;</div>
+        <h1 class="title" id="title">Nothing is playing</h1>
+        <div class="artist" id="artist">Start a song in Spotify, YouTube or any player — it shows up here and on the screen.</div>
+      </div>
+      <div class="transport">
+        <button type="button" class="round" id="prev" aria-label="Previous song"><svg viewBox="0 0 24 24"><path d="M6 5h2v14H6zM20 5v14L9.5 12z"/></svg></button>
+        <button type="button" class="round round--big" id="play" aria-label="Play or pause"><svg viewBox="0 0 24 24" id="playIcon"><path d="M8 5v14l11-7z"/></svg></button>
+        <button type="button" class="round" id="next" aria-label="Next song"><svg viewBox="0 0 24 24"><path d="M16 5h2v14h-2zM4 5v14l10.5-7z"/></svg></button>
+      </div>
+      <div class="progress">
+        <span class="num" id="tCur">0:00</span>
+        <div class="bar" id="bar" role="slider" tabindex="-1" aria-label="Song position"><div class="bar-fill" id="barFill"></div></div>
+        <span class="num" id="tDur">0:00</span>
+      </div>
+    </div>
+
+    <div class="lyrics-head">
+      <span class="label">Lyrics</span>
+      <span class="lyr-state" id="lyrState"></span>
+      <div class="seg seg--small" role="radiogroup" aria-label="Clicking a line" id="clickSeg">
+        <span class="seg-label">Click a line to</span>
+        <button type="button" role="radio" data-click="seek">jump there</button>
+        <button type="button" role="radio" data-click="sync">sync it to now</button>
+      </div>
+    </div>
+    <p class="sync-hint" id="syncHint" hidden>Lyrics far off? Click the line you hear right now — it snaps into place.</p>
+    <div class="lyrics" id="lyrics">
+      <div class="lyrics-inner" id="lyricsInner"></div>
+      <div class="lyrics-empty" id="lyricsEmpty" hidden></div>
+    </div>
+
+    <section class="sync" aria-label="Timing">
+      <div class="sync-head">
+        <span class="label">Timing</span>
+        <span class="readout" id="readout">original timing</span>
+        <span class="readout-sub" id="readoutSub"></span>
+        <button type="button" class="link" id="resetTiming">Reset</button>
+      </div>
+      <canvas class="strip" id="strip" tabindex="0" aria-label="Lyrics timeline. Drag sideways, scroll, or use the arrow keys to shift the lyrics; Space when the highlighted line starts."></canvas>
+      <div class="sync-controls">
+        <div class="nudges" aria-label="Show the lyrics earlier">
+          <button type="button" class="nudge" data-nudge="1000" title="Lyrics 1 s earlier (Shift + ←)">‹‹ 1 s</button>
+          <button type="button" class="nudge" data-nudge="100" title="Lyrics 0.1 s earlier (←)">‹ 0.1</button>
+        </div>
+        <button type="button" class="tap" id="tap" title="Space">
+          <span class="tap-label">Tap when this line starts</span>
+          <span class="tap-line" id="tapLine">—</span>
+        </button>
+        <div class="nudges" aria-label="Show the lyrics later">
+          <button type="button" class="nudge" data-nudge="-100" title="Lyrics 0.1 s later (→)">0.1 ›</button>
+          <button type="button" class="nudge" data-nudge="-1000" title="Lyrics 1 s later (Shift + →)">1 s ››</button>
+        </div>
+      </div>
+      <p class="keys"><kbd>Space</kbd> tap &nbsp;·&nbsp; <kbd>←</kbd> <kbd>→</kbd> 0.1 s &nbsp;·&nbsp; <kbd>Shift</kbd> + arrows 1 s &nbsp;·&nbsp; or drag the strip</p>
+    </section>
+  </section>
+
+  <aside class="rail">
+    <nav class="tabs" role="tablist" aria-label="Settings">
+      <button type="button" role="tab" data-tab="lyrics" aria-selected="true">Lyrics</button>
+      <button type="button" role="tab" data-tab="screen">Screen</button>
+      <button type="button" role="tab" data-tab="players">Players</button>
+      <button type="button" role="tab" data-tab="device">Device</button>
+    </nav>
+
+    <!-- Lyrics source -->
+    <div class="tabpanel" role="tabpanel" id="tab-lyrics">
+      <div class="card source">
+        <div class="source-top"><span class="badge" id="kindBadge">—</span><span class="source-text" id="sourceText">Nothing is playing.</span></div>
+        <p class="source-hint" id="sourceHint"></p>
+        <div class="btn-row">
+          <button type="button" class="btn" id="btnChoose">Choose another version</button>
+          <button type="button" class="btn" id="btnEdit">Edit lyrics</button>
+        </div>
+        <div class="btn-row btn-row--quiet">
+          <button type="button" class="link" id="btnReload">Search again</button>
+          <button type="button" class="link" id="btnNone">This song has no lyrics</button>
+          <button type="button" class="link link--danger" id="btnDeleteFile" hidden>Delete my lyrics file</button>
+          <button type="button" class="link" id="btnFolder">Open lyrics folder</button>
+        </div>
+      </div>
+      <div class="search" id="search" hidden>
+        <form class="search-form" id="searchForm">
+          <input type="search" id="searchQ" placeholder="Artist and song title" aria-label="Search LRCLIB">
+          <button type="submit" class="btn btn--accent">Search</button>
+        </form>
+        <p class="muted small" id="searchNote">Versions from LRCLIB. A length close to the song's means the timing will match.</p>
+        <ol class="results" id="results"></ol>
+      </div>
+    </div>
+
+    <!-- Screen look -->
+    <div class="tabpanel" role="tabpanel" id="tab-screen" hidden>
+      <div class="field">
+        <div class="field-label">Background</div>
+        <div class="themes" role="radiogroup" aria-label="Background">
+          <button type="button" role="radio" class="theme" data-set="display.theme" data-value="cover"><span class="theme-swatch theme-swatch--cover"></span>Blurred cover</button>
+          <button type="button" role="radio" class="theme" data-set="display.theme" data-value="gradient"><span class="theme-swatch theme-swatch--gradient"></span>Cover colour</button>
+          <button type="button" role="radio" class="theme" data-set="display.theme" data-value="black"><span class="theme-swatch theme-swatch--black"></span>Black</button>
+        </div>
+      </div>
+      <div class="field field--row">
+        <div class="field-label">Layout</div>
+        <div class="seg" role="radiogroup">
+          <button type="button" role="radio" data-set="display.layout" data-value="full">Cover + lyrics</button>
+          <button type="button" role="radio" data-set="display.layout" data-value="lyrics">Lyrics only</button>
+        </div>
+      </div>
+      <div class="field field--row">
+        <div class="field-label">Text size</div>
+        <div class="seg" role="radiogroup">
+          <button type="button" role="radio" data-set="display.size" data-value="normal">Normal</button>
+          <button type="button" role="radio" data-set="display.size" data-value="large">Large</button>
+        </div>
+      </div>
+      <div class="field field--row">
+        <div class="field-label">Lines</div>
+        <div class="seg" role="radiogroup">
+          <button type="button" role="radio" data-set="display.align" data-value="center">Centered</button>
+          <button type="button" role="radio" data-set="display.align" data-value="left">Left</button>
+        </div>
+      </div>
+      <label class="toggle"><input type="checkbox" data-set="display.karaoke"><span>Fill the current line as it's sung</span></label>
+      <div class="field field--row">
+        <div class="field-label">When nothing plays</div>
+        <div class="seg" role="radiogroup">
+          <button type="button" role="radio" data-set="display.idle" data-value="clock">Clock</button>
+          <button type="button" role="radio" data-set="display.idle" data-value="off">Dark screen</button>
+        </div>
+      </div>
+      <label class="toggle"><input type="checkbox" data-set="display.clock24"><span>24-hour clock</span></label>
+      <label class="toggle"><input type="checkbox" data-set="display.rotation" data-on="3" data-off="1"><span>Screen is mounted upside down</span></label>
+      <div class="card card--quiet">
+        <div class="field-label">Colours look wrong?</div>
+        <label class="toggle"><input type="checkbox" data-set="display.invert"><span>Invert colours <em>(black looks white)</em></span></label>
+        <label class="toggle"><input type="checkbox" data-set="display.bgr"><span>Swap red and blue</span></label>
+        <button type="button" class="btn" id="btnTest">Show colour test on the screen</button>
+      </div>
+      <label class="toggle"><input type="checkbox" data-set="button"><span>BOOT button: click play/pause, double-click next song, hold to turn the screen off</span></label>
+    </div>
+
+    <!-- Players -->
+    <div class="tabpanel" role="tabpanel" id="tab-players" hidden>
+      <p class="muted small">Every player in the Windows media flyout shows up here. The screen follows the one you last started, and stays on it while it's paused.</p>
+      <ul class="players" id="players"></ul>
+      <label class="toggle"><input type="checkbox" data-set="skip_long"><span>Skip videos longer than 20 minutes <em>(screensavers, streams, podcasts)</em></span></label>
+      <div class="field field--row">
+        <div class="field-label">Show the clock after a pause of</div>
+        <select id="idleAfter" data-set="idle_after_s" data-number>
+          <option value="30">30 seconds</option><option value="60">1 minute</option><option value="120">2 minutes</option>
+          <option value="300">5 minutes</option><option value="900">15 minutes</option><option value="3600">1 hour</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- Device and app -->
+    <div class="tabpanel" role="tabpanel" id="tab-device" hidden>
+      <dl class="facts" id="facts"></dl>
+      <div class="btn-row">
+        <button type="button" class="btn" id="btnReconnect">Reconnect</button>
+        <button type="button" class="btn" id="btnReboot">Restart the screen</button>
+      </div>
+      <div class="field">
+        <div class="field-label">Timing for every song</div>
+        <div class="global">
+          <button type="button" class="nudge" data-global="100" title="All lyrics 0.1 s earlier">‹ 0.1</button>
+          <span class="global-val" id="globalVal">no shift</span>
+          <button type="button" class="nudge" data-global="-100" title="All lyrics 0.1 s later">0.1 ›</button>
+        </div>
+        <p class="muted small">Bluetooth headphones play sound a little late — if every song's lyrics run ahead, try 0.2 s later here.</p>
+      </div>
+      <label class="toggle"><input type="checkbox" id="startup"><span>Start Lyrics Display with Windows <em>(runs hidden; this page stays at the same address)</em></span></label>
+      <div class="field field--row">
+        <div class="field-label">Date on the clock</div>
+        <select data-set="date_lang">
+          <option value="auto">Windows language</option><option value="en">English</option><option value="ru">Русский</option><option value="kk">Қазақша</option>
+        </select>
+      </div>
+      <p class="muted small" id="lanNote"></p>
+      <details class="log-wrap" open>
+        <summary>Activity</summary>
+        <ol class="log" id="log"></ol>
+      </details>
+    </div>
+  </aside>
+</main>
+
+<dialog class="editor" id="editor" aria-labelledby="edTitle">
+  <form method="dialog" class="editor-form" id="editorForm">
+    <header class="editor-head">
+      <h2 id="edTitle">Edit lyrics</h2>
+      <button type="button" class="round round--ghost" id="edClose" aria-label="Close">✕</button>
+    </header>
+    <p class="muted small" id="edNote"></p>
+    <div class="editor-modes seg" role="radiogroup">
+      <button type="button" role="radio" data-mode="text" aria-checked="true">Text</button>
+      <button type="button" role="radio" data-mode="tap">Sync by tapping</button>
+    </div>
+    <textarea id="edText" spellcheck="false" placeholder="[00:12.50] First line of the song&#10;[00:17.20] Second line&#10;&#10;Or paste plain lyrics and use “Sync by tapping”."></textarea>
+    <div class="tapper" id="tapper" hidden>
+      <p class="muted small">Play the song from the start. Press <kbd>Space</kbd> (or the button) the moment each line begins. <kbd>Backspace</kbd> undoes the last one.</p>
+      <ol class="tap-lines" id="tapLines"></ol>
+      <div class="btn-row">
+        <button type="button" class="btn btn--accent tap-big" id="tapNow">Next line starts now</button>
+        <button type="button" class="btn" id="tapUndo">Undo</button>
+        <button type="button" class="link" id="tapRestart">Start over</button>
+        <button type="button" class="link" id="tapSeek0">Jump the song to 0:00</button>
+      </div>
+    </div>
+    <footer class="editor-foot">
+      <span class="muted small" id="edFile"></span>
+      <button type="button" class="btn" id="edCancel">Cancel</button>
+      <button type="button" class="btn btn--accent" id="edSave">Save lyrics</button>
+    </footer>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

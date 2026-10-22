@@ -1,4 +1,6 @@
 Put your own lyrics here when LRCLIB doesn't have a song (or has bad timing).
+Easiest: the control panel (http://localhost:8765) -> Lyrics -> Edit lyrics saves
+them here for you, and can time them while you tap Space along with the song.
 
 File name:  Artist - Title.lrc      (or just  Title.lrc)
             The name is compared loosely: case, punctuation and "(Official Video)"

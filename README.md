@@ -1,26 +1,31 @@
 # Lyrics Display — ESP32-S3 + 2.8" TFT
 
 Shows the lyrics of whatever you're playing on your Windows PC, synced line by line,
-on a 2.8" GMT028-05 (ST7789, 240×320) screen driven by an ESP32-S3.
+on a 2.8" GMT028-05 (ST7789, 240×320) screen driven by an ESP32-S3 — with a control panel
+in your browser to fix the timing, pick the right lyrics and style the screen.
 
 ![What the screen looks like](docs/preview.png)
 
 - Works with **any player Windows knows about**: Spotify, YouTube / YouTube Music in Chrome or Edge,
   Yandex Music, Apple Music, VLC…
-- Synced lyrics come from [LRCLIB](https://lrclib.net) (free, no account). Songs it doesn't have can be
-  added as `.lrc` files.
+- Synced lyrics from [LRCLIB](https://lrclib.net) (free, no account). Missing songs: paste the lyrics in
+  the control panel and **time them by tapping Space** while the song plays.
+- **Control panel** at <http://localhost:8765>: live lyrics, a timeline you drag to sync the lyrics,
+  play / pause / skip, choose another version of the lyrics, screen settings.
+- The screen: blurred album-art background, karaoke fill on the line being sung, smooth scrolling,
+  a "lyrics only" layout with large text, and a clock when nothing plays.
+- **BOOT button** on the board: click = play/pause, double-click = next song, hold = screen off/on.
 - Kazakh, Russian and English (plus most Latin-alphabet languages): Ә Ғ Қ Ң Ө Ұ Ү Һ І all included.
-- Cover art, a colour theme taken from the cover, a progress bar, a smooth scroll between lines, and a clock
-  when nothing is playing.
 
 ```
- Windows PC                                            ESP32-S3 + TFT
-┌────────────────────────────────────────┐   USB    ┌──────────────────────┐
-│ Spotify / browser / …                  │  cable   │ firmware/            │
-│   └─ Windows media controls            │ ───────▶ │   LyricsDisplay      │
-│        └─ pc/lyrics_bridge.py ─ LRCLIB │  lyrics, │ draws & scrolls      │
-│             (what's playing, where)    │  position│ the lyrics           │
-└────────────────────────────────────────┘          └──────────────────────┘
+ Windows PC                                                 ESP32-S3 + TFT
+┌───────────────────────────────────────────────┐   USB    ┌──────────────────────┐
+│ Spotify / browser / …                         │  cable   │ firmware/            │
+│   └─ Windows media controls                   │ ───────▶ │   LyricsDisplay      │
+│        └─ pc/start.bat ─ LRCLIB               │  lyrics, │ draws & scrolls      │
+│             └─ control panel :8765 (browser)  │  timing  │ the lyrics           │
+└───────────────────────────────────────────────┘ ◀─────── └──────────────────────┘
+                                                   button
 ```
 
 ---
@@ -52,17 +57,22 @@ Install the **esp32 by Espressif Systems** board package (tested with 3.3.12) fr
    If your board has two USB-C ports, use the **native** one (labelled `USB`, appears as "USB JTAG/serial debug unit").
    On the author's board the other one (`COM`, CH343 chip) stopped talking to the ESP32.
    If no port appears: hold **BOOT** while plugging in.
-2. Open **Arduino IDE → File → Open →** `firmware/LyricsDisplay/LyricsDisplay.ino`.
-3. **Tools** menu:
+2. **Close the Lyrics Display app** if it's running (only one program can use the port).
+3. Open **Arduino IDE → File → Open →** `firmware/LyricsDisplay/LyricsDisplay.ino`.
+4. **Tools** menu:
    - Board: **esp32 → ESP32S3 Dev Module**
    - USB CDC On Boot: **Enabled**
    - Port: the COM port that appeared when you plugged the board in
    - Leave everything else at its default.
-4. Click **Upload** (→).
+5. Click **Upload** (→).
    If it hangs at `Connecting......`: hold the **BOOT** button, press and release **RESET** (or RST/EN),
    then release BOOT, and upload again.
 
-After the upload, the screen shows a **colour test** for 2.5 seconds, then *"Waiting for the PC app"*.
+After the upload the screen shows *"Lyrics Display"* for a moment, then *"Waiting for the PC app"*.
+
+> **Updating from the first version?** Upload the firmware again exactly like this. The new PC app still
+> works with the old firmware, but the screen settings, the new look and the BOOT button need the new one
+> (the control panel tells you which one is running).
 
 <details><summary>Same thing from a terminal (arduino-cli)</summary>
 
@@ -75,26 +85,78 @@ set CLI="%LOCALAPPDATA%\Programs\Arduino IDE\resources\app\lib\backend\resources
 
 ## 3. Start the PC app
 
-Close the Arduino Serial Monitor if it's open, then double-click **`pc\start.bat`**.
-The first run installs the Python packages it needs. Then play a song:
+Double-click **`pc\start.bat`**. The first run installs the Python packages it needs and opens the
+**control panel** in your browser. Later you get there with **`pc\Control panel.url`**, by pressing `o`
+in the start.bat window, or by typing <http://localhost:8765>. Then play a song:
 
 ```
-22:27:44 ESP32 connected on COM5
+22:27:44 Control panel: http://localhost:8765
+22:27:44 ESP32 connected on COM5 (firmware v2)
 22:27:44 ▶ Imagine Dragons — Believer  [Spotify]
 22:27:45    synced lyrics, 45 lines from LRCLIB #379
 22:27:52    0:07  First things first, I'ma say all the words inside my head
 ```
 
-**Keys in the start.bat window** (for the song that's playing):
+**Start automatically with Windows:** Control panel → **Device** → *Start Lyrics Display with Windows*.
+It then runs without a window (output goes to `pc\bridge.log`) and the panel is at the same address.
 
-| Key | What it does |
-|-----|--------------|
-| `+` / `-` | lyrics 250 ms earlier / later. Handy for YouTube videos with an intro. Remembered per song. |
-| `0` | reset that song's timing |
-| `r` | download the lyrics again (e.g. after adding an `.lrc` file) |
+---
 
-**Start automatically with Windows:** press `Win+R`, type `shell:startup`, and put a shortcut to
-`pc\start_hidden.vbs` in that folder. It runs without a window and writes its output to `pc\bridge.log`.
+## Getting the timing right
+
+Lyrics from LRCLIB are timed for the album version of a song. Music videos often have an intro, a
+remix runs faster, Bluetooth headphones play a bit late… The **Timing** box in the control panel fixes it,
+and the fix is **remembered for that song**:
+
+| What to do | How |
+|------------|-----|
+| **Tap** | Press **Space** (or the big button) the moment the line shown on the button starts. Best for small errors. |
+| **Way off** (several seconds) | Above the lyrics, set *Click a line to* → **sync it to now**, then click the line you hear being sung. |
+| **Nudge** | `‹ 0.1` / `0.1 ›` buttons, or the **← →** keys (with **Shift**: 1 s). ← = lyrics earlier. |
+| **Drag** | Grab the timeline strip under the lyrics and slide the lines left (earlier) or right (later), or scroll on it. |
+| **Every song is off by the same amount** | Device tab → *Timing for every song* (e.g. 0.2 s later for Bluetooth headphones). |
+
+The screen shows a short message like *"Lyrics 0.5 s earlier"* when you change it. **Reset** goes back
+to the original timing. Keys in the start.bat window still work too: `+` / `-` (0.25 s), `s` (tap), `0` (reset).
+
+## Wrong or missing lyrics
+
+Control panel → **Lyrics** tab:
+
+- **Choose another version** — searches LRCLIB and lists the matches. *Same length* means its timing
+  fits the song you're playing. Your choice is remembered.
+- **Edit lyrics** — fix a line, or paste lyrics from anywhere. Saved as `pc\lyrics\Artist - Title.lrc`,
+  which wins over LRCLIB from then on.
+- **Sync by tapping** (in the editor) — for lyrics without timing (or that you pasted): play the song from
+  the start and press **Space** whenever a new line begins. Save, done — synced lyrics for that song forever.
+- **This song has no lyrics** — stops it from showing wrong ones. **Search again** — forgets the choice.
+
+You can also drop `.lrc` files into `pc\lyrics\` yourself ([format](pc/lyrics/README.txt)), and add songs on
+[lrclib.net](https://lrclib.net) for everyone.
+
+## The screen
+
+Control panel → **Screen** tab (the ESP32 remembers these, even without the PC):
+
+- **Background**: blurred cover, cover colour, or black.
+- **Layout**: cover + title + lyrics + progress, or **lyrics only** (more lines, readable from across the room).
+- **Text size** normal / large, lines centered / left, **karaoke fill** on / off.
+- **When nothing plays**: clock or dark screen. 24-hour clock.
+- **Upside down**, **invert colours**, **swap red and blue** — fixes for the screen itself, with a colour test.
+
+The buttons at the top of the panel switch the screen between **Lyrics** (automatic), **Clock** and **Off**.
+The module has no backlight pin, so "Off" is a black screen with the backlight still on.
+
+**BOOT button** (needs the new firmware): click = play/pause, double-click = next song, hold ~1 s = screen
+off/on (works even when the PC app isn't running). It can be turned off in the Screen tab.
+
+## Which player is followed
+
+The **Players** tab lists everything in the Windows media flyout. The screen follows the player you most
+recently started (or skipped a song in) and **stays on it while it's paused** — it doesn't jump to some
+other paused player. **Videos longer than 20 minutes are skipped** (screensavers, "10 hours of rain",
+streams), so they can't steal the screen from your music. You can also pin one player, or ignore one.
+After a pause of 2 minutes (changeable) the screen shows the clock.
 
 ### Options
 
@@ -102,53 +164,52 @@ Add these to the `python lyrics_bridge.py` line in `start.bat`, or run them in a
 
 | Option | What it does |
 |--------|--------------|
-| `--offset 300` | show lyrics 300 ms earlier (negative = later) if they feel out of sync |
-| `--ignore Telegram` | don't follow that app (repeatable) |
-| `--lang kk` / `ru` / `en` | language of the date on the clock screen (default: your Windows language) |
-| `--idle-after 120` | show the clock after 2 min of pause (default 5 min) |
+| `--lan` | let your phone (same Wi-Fi) open the control panel; the address is shown in the Device tab |
 | `--port COM5` | use this port instead of finding the ESP32 automatically |
+| `--web-port 8765` | another port for the control panel |
+| `--ignore Telegram` | don't follow that app (repeatable; the Players tab does the same) |
 | `--console` | no ESP32 needed: print the lyrics in the terminal |
 | `--test "Artist - Title"` | pretend a song is playing (tests the display without music) |
-
-### Missing or wrong lyrics
-
-Put an `.lrc` file named **`Artist - Title.lrc`** in `pc\lyrics\`. It takes priority over LRCLIB.
-The format is in [`pc/lyrics/README.txt`](pc/lyrics/README.txt). You can also add the song on
-[lrclib.net](https://lrclib.net) for everyone.
-Downloaded lyrics are cached in `pc\cache\`. Delete a file there to download it again.
+| `--fake-device` | pretend an ESP32 is connected (try the control panel without hardware) |
 
 ---
 
 ## Troubleshooting
 
-| What you see | Fix (in `config.h` unless noted, then upload again) |
-|--------------|-------------------------------------------|
-| Screen stays white or black | Check the wiring first (CS, DC, RST, SCL, SDA, and VCC on **3V3**). Flash `firmware/TftTest` to test the screen on its own (it cycles full-screen colours). Then try `TFT_SPI_MODE 3`, and after that `TFT_SPI_FREQ 20000000`. |
+| What you see | Fix |
+|--------------|-----|
+| Screen stays white or black | Check the wiring first (CS, DC, RST, SCL, SDA, and VCC on **3V3**). Flash `firmware/TftTest` to test the screen on its own (it cycles full-screen colours). Then try `TFT_SPI_MODE 3` in `config.h`, and after that `TFT_SPI_FREQ 20000000`. |
 | Screen stays dark and the ESP32 stops responding once the display is wired | The display isn't getting power: use the `3V3` pin for VCC, not `5V`. |
-| Colours are inverted (black background looks white) | `TFT_INVERT true` |
-| Red and blue are swapped in the colour test | `TFT_BGR true` |
-| Picture is upside down | `TFT_ROTATION 3` |
+| Colours inverted, red/blue swapped, upside down | Control panel → Screen → *Colours look wrong?* (or `TFT_INVERT` / `TFT_BGR` / `TFT_ROTATION` in `config.h`) |
 | Random pixels or noise | Shorter or better jumper wires, then `TFT_SPI_FREQ 20000000` |
 | Stuck on "Waiting for the PC app" | Run `pc\start.bat`. It should print *ESP32 connected*. |
 | `COMx is busy` | Close the Arduino IDE Serial Monitor (only one program can use the port at a time) |
+| The control panel doesn't open | The app isn't running, or another program uses port 8765 (start.bat says so): use `--web-port 8780`. |
+| Lyrics follow the wrong player | Players tab: pin the right one, or ignore the other. |
+| Lyrics consistently early or late | See *Getting the timing right*. Every song: Device → *Timing for every song*. |
 | No COM port / upload fails | Use a data USB cable (some cables only charge), and use the BOOT + RESET trick above. Boards with a CH340 chip need the [CH340 driver](https://www.wch-ic.com/downloads/CH341SER_EXE.html) if Windows doesn't find it. |
 | A player isn't detected | It has to show up in the Windows volume / media flyout. If a desktop app doesn't, use its web version in Chrome or Edge. |
-| "No lyrics found" | LRCLIB doesn't have the song. Add an `.lrc` file (see above). |
-| Lyrics consistently early or late | `--offset` in `start.bat` |
-| "~" before the song length | Only unsynced lyrics exist, so the scrolling is estimated |
+| "~" before the song length | Only unsynced lyrics exist, so the scrolling is estimated — use *Sync by tapping* |
 
 ## How it works
 
-- **`pc/lyrics_bridge.py`** reads the Windows *System Media Transport Controls* (the same thing the
-  volume flyout shows). That gives it the title, artist, playback position and cover of the current song.
-  It cleans up YouTube-style titles ("Artist - Song (Official Video)"), looks up lyrics
-  (`pc/lyrics` → `pc/cache` → LRCLIB) and sends them to the ESP32 as JSON lines over USB. After that it
-  sends the playback position twice a second.
+- **`pc/start.bat`** runs `lyrics_bridge.py`, which reads the Windows *System Media Transport Controls*
+  (what the volume flyout shows): title, artist, cover and playback position of every player.
+  Players report their position only now and then, so the app runs its own clock in between — and when a
+  player pauses or resumes without a fresh report, it freezes / continues its own estimate instead of
+  trusting the stale one (that used to make the lyrics jump ahead after a pause).
+- It looks up lyrics (`pc/lyrics` → `pc/cache` → LRCLIB), cleans up YouTube-style titles
+  ("Artist - Song (Official Video)"), and sends everything to the ESP32 as JSON lines over USB:
+  the lyrics, a 96×96 cover, a 64×48 blurred background, and the playback position twice a second.
+  Big messages are acknowledged by the ESP32 one at a time, because its USB driver silently drops data
+  when its buffer is full. The protocol is described at the top of
+  [`pc/lyricsdisplay/device.py`](pc/lyricsdisplay/device.py).
+- The control panel (`pc/web/`) is served by the same app and gets live updates from it.
 - **`firmware/LyricsDisplay`** keeps its own clock between position updates, finds the current line,
-  and draws the screen with [LovyanGFX](https://github.com/lovyan03/LovyanGFX). It draws in 320×40 strips
-  into two small buffers, sending one to the display by DMA while drawing the other, so there's no flicker
-  and no PSRAM is needed.
-  Text uses anti-aliased Noto Sans fonts converted to LovyanGFX's VLW format and compiled into the firmware.
+  and draws the screen with [LovyanGFX](https://github.com/lovyan03/LovyanGFX) in 320×40 strips into two
+  small buffers, sending one to the display by DMA while drawing the other — no flicker, no PSRAM needed.
+  The blurred cover is stretched 5× and dithered while drawing. Text uses anti-aliased Noto Sans fonts
+  converted to LovyanGFX's VLW format and compiled into the firmware.
 
 ### Files
 
@@ -156,14 +217,20 @@ Downloaded lyrics are cached in `pc\cache\`. Delete a file there to download it 
 firmware/TftTest/         tiny sketch that only fills the screen with colours (hardware test)
 firmware/LyricsDisplay/   Arduino sketch
   config.h                pins and display settings  <- the file you may need to edit
+  LyricsDisplay.ino       USB protocol, settings, BOOT button, which screen to show
+  ui.h                    the screens: layout, lyrics, karaoke, clock, toasts
+  gfx.h                   drawing basics: strips, backgrounds, text, icons
   display.h               LovyanGFX driver setup (ST7789, SPI)
-  ui.h                    everything that draws (layout, colours, animation)
-  model.h                 song / lyrics / playback-clock data
+  model.h                 song / lyrics / settings / clock data
   src/fonts/*.h           generated fonts
 pc/
   start.bat               double-click to run
-  lyrics_bridge.py        the PC app
+  Control panel.url       opens the control panel
+  lyrics_bridge.py        the PC app (entry point)
+  lyricsdisplay/          the PC app's code (media, lyrics, cover art, device link, web server)
+  web/                    the control panel (HTML, CSS, JavaScript)
   lyrics/                 your own .lrc files
+  tests/                  python -m unittest discover tests
 tools/
   make_fonts.py           TTF -> VLW fonts for the firmware (+ pc/font_charset.txt)
   preview.py              renders docs/preview.png: the screen, without hardware
@@ -173,11 +240,11 @@ tools/
 
 ### Customising
 
-- **Look:** the layout constants and colours are at the top of `firmware/LyricsDisplay/ui.h`.
-  `LYRICS_CENTERED`, the animation speed and the default colour are in `config.h`.
+- **Look:** most things are in the control panel. Layout sizes and colours are at the top of
+  `firmware/LyricsDisplay/ui.h`; animation timing and the default colour in `config.h`.
 - **Fonts / more alphabets:** edit `FONTS` / `TEXT_CHARSET` in `tools/make_fonts.py`, then run
-  `python tools/make_fonts.py` and upload again. The current fonts use about 310 KB of the 1.2 MB app space.
-  Korean, Japanese or Chinese need a CJK font and much more flash.
+  `python tools/make_fonts.py` and upload again. The fonts use about 545 KB of the 1.2 MB app space
+  (the whole firmware about 975 KB). Korean, Japanese or Chinese need a CJK font and much more flash.
 - **Preview changes without hardware:** `python tools/preview.py` (mirrors the firmware layout; keep them in sync).
 
 ## Credits

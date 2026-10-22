@@ -1,6 +1,8 @@
 # Generated or personal - not part of the source
 pc/cache/
 pc/bridge.log
+pc/settings.json
+*.tmp
 pc/lyrics/*
 !pc/lyrics/README.txt
 tools/build/
