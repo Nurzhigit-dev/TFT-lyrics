@@ -506,7 +506,7 @@ class App:
 
     def cfg_message(self):
         d = self.settings.display
-        return {"t": "cfg", "theme": d["theme"], "layout": d["layout"], "size": d["size"], "align": d["align"],
+        return {"t": "cfg", "theme": d["theme"], "layout": d["layout"], "size": d["size"],
                 "karaoke": int(d["karaoke"]), "idle": d["idle"], "rot": d["rotation"], "inv": int(d["invert"]),
                 "bgr": int(d["bgr"]), "h24": int(d["clock24"]), "btn": int(self.settings["button"])}
 

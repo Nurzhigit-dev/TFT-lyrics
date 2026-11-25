@@ -234,7 +234,6 @@ function renderLyricsState() {
   $("#lyricsInner").hidden = !!msg;
   $("#lyrState").textContent = kind === "plain" ? "not synced — the timing is a guess" : kind === "sync" ? "" : "";
   const box = $("#lyrics");
-  box.classList.toggle("align-left", !!(S && S.settings.display.align === "left"));
   box.classList.toggle("paused", !!(S && !S.pos.playing));
 }
 

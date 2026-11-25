@@ -47,7 +47,5 @@
 #define LINK_BAUD 921600   // only matters for boards whose USB goes through a CH340/CP2102 chip
 
 // ---- Look & feel ---------------------------------------------------------------
-#define LYRICS_LEAD_MS    150    // switch lines slightly early so the scroll finishes on time
-#define SCROLL_ANIM_MS    420    // duration of the line-change animation
-#define SCROLL_STAGGER_MS 34     // each line below the current one starts moving this much later
+#define LYRICS_LEAD_MS    150    // a new line (or page of a long one) clears the screen this much early
 #define DEFAULT_ACCENT    0x8B5CF6u  // used before a song's cover arrives (RGB888)

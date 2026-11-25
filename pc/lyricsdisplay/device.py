@@ -6,7 +6,7 @@ boards whose USB goes through a CH340/CP2102 chip; the ESP32-S3's own USB ignore
 
 PC -> ESP32
   hello                                the ESP32 answers "hi"
-  cfg    theme layout size align karaoke idle rot inv bgr h24 btn
+  cfg    theme layout size karaoke idle rot inv bgr h24 btn
                                        display settings (the ESP32 also saves them)
   track  id ti ar dur st acc           a song: title, artist, length, lyrics state
                                        (load|sync|plain|none|inst), accent colour RRGGBB

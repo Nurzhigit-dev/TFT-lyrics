@@ -1,731 +1,561 @@
-// Everything that draws the screens: layout, lyrics, header, footer, clock, overlays.
+// Everything on the screen and how it moves.
+//
+// Two quiet styles:
+//   Dark:  black. A rose on the right; the line being sung as a narrow justified column
+//          hanging from the top of its petals.
+//   White: white. A vinyl record and the cover as a picture disc slowly turning on the
+//          left; the line in condensed black letters, in centred rows.
+// In both, each word fades in the moment it's sung. No title bar, no times, no progress
+// bar - just the words and the picture. Nothing shakes: text only ever appears, it never moves.
 #pragma once
-#include <limits.h>
+#include <stdio.h>
 #include "gfx.h"
 #include "model.h"
-#include "src/fonts/font_lyrics.h"
-#include "src/fonts/font_lyrics_l.h"
-#include "src/fonts/font_title.h"
-#include "src/fonts/font_small.h"
-#include "src/fonts/font_clock.h"
+#include "src/rose.h"
 
 namespace ui {
 using namespace gfx;
 
 Settings cfg;
+constexpr int ART_BIG = 128;          // the cover the PC sends (square RGB565): the white style's picture disc
 
-// ---- Layout (landscape 320x240) --------------------------------------------------
-// Full:        header (cover, title, artist) | lyrics | footer (time, progress bar)
-// Lyrics only: lyrics over the whole screen, a thin progress line at the bottom
-struct Metrics {
-  int headerH, lyrY, lyrH, footY, footH;
-  int rowH, rowBase, lineGap, anchorY, fadePx, padX, textW;
-  const lgfx::IFont* font;
-} M;
+// ---- Style and layout ---------------------------------------------------------------
+struct Style {
+  bool white;
+  RGB bg, ink, soft, faint;           // background, text, second line, small print
+  const Font* font;                   // lyrics
+  int lineH;
+  int tx0, tx1;                       // where text may go (left / right edge)
+  int colW;                           // dark: the column the words are justified in (a long word widens it)
+  bool pic;                           // the picture is shown ("Picture: shown" in the panel)
+} S;
 
-constexpr int ART_BIG = 96, ART_SMALL = 48;          // the PC sends ART_BIG; the header shows it halved
-constexpr int HDR_ART_X = 9, HDR_ART_Y = 5, HDR_ART_R = 8;
-constexpr int TITLE_X = HDR_ART_X + ART_SMALL + 11;
-constexpr int MQ_BOX = W - 10 - TITLE_X;
-// how bright text is: mix(background, white, k)
-constexpr float K_PAST = 0.36f, K_FUTURE = 0.44f, K_UNSUNG = 0.62f;
+constexpr int CY = 120;                                   // everything is centred on this row
+constexpr int ROSE_X = 232 - ROSE_SIZE / 2, ROSE_Y = CY - ROSE_SIZE / 2;   // dark: the rose
+constexpr int HANG_Y = ROSE_Y + ROSE_TOP;                 // dark: the text hangs from the top of its petals
+constexpr float VIN_X = 52, DISC_X = 94, DISC_R = 36;     // white: record and picture disc
 
 void computeMetrics() {
-  const bool full = cfg.layout == 0, large = cfg.size == 1;
-  M.headerH = full ? 58 : 0;
-  M.footH = full ? 26 : 4;
-  M.footY = H - M.footH;
-  M.lyrY = M.headerH;
-  M.lyrH = M.footY - M.lyrY;
-  M.font = large ? &fLyricsL : &fLyrics;
-  M.rowH = large ? 35 : 28;
-  M.rowBase = large ? 26 : 20;
-  M.lineGap = large ? 10 : 8;
-  M.anchorY = (int)(M.lyrH * 0.42f);
-  M.fadePx = full ? 30 : 42;
-  M.padX = cfg.align == 1 ? 16 : 14;
-  M.textW = W - 2 * M.padX;
+  S.white = cfg.theme == 1;
+  S.pic = cfg.layout == 0;
+  const bool large = cfg.size == 1;
+  if (S.white) {
+    S.bg = WHITE;
+    S.ink = {16, 16, 18};
+    S.soft = {118, 118, 124};
+    S.faint = {172, 172, 178};
+    S.font = large ? &font_white_l : &font_white;
+    S.lineH = large ? 34 : 28;
+    S.tx0 = S.pic ? 144 : 16;
+    S.tx1 = S.pic ? 308 : 304;
+  } else {
+    S.bg = BLACK;
+    S.ink = WHITE;
+    S.soft = {138, 138, 142};
+    S.faint = {84, 84, 88};
+    S.font = large ? &font_dark_l : &font_dark;
+    S.lineH = large ? 30 : 24;
+    S.tx0 = S.pic ? W - ROSE_X - ROSE_RIGHT : 28;                   // the same margin as right of the rose
+    S.tx1 = S.pic ? ROSE_X + ROSE_LEFT - 16 : W - 28;
+    S.colW = min(S.tx1 - S.tx0, S.font->size * (S.pic ? 6 : 8));   // a few words a line, like a poem
+  }
 }
 
-// ---- Theme ----------------------------------------------------------------------------
+// Text hangs from the top of the rose (dark with the picture) or is centred on CY.
+static bool hangs() { return !S.white && S.pic; }
+
+// baseline of line k of a block of n lines
+static int baselineOf(const Font& f, int lineH, int k, int n) {
+  const int cap = f.size * 72 / 100;
+  if (hangs()) {   // cap tops level with the top petals; moved up only if the block would run off the screen
+    int top = max(14, min(HANG_Y, H - 14 - (cap + (n - 1) * lineH + f.descent)));
+    return top + cap + k * lineH;
+  }
+  return CY - n * lineH / 2 + k * lineH + (lineH + cap) / 2;
+}
+
+// ---- Motion ------------------------------------------------------------------------
+struct Motion {
+  uint32_t last = 0;
+  float dt = 0;
+  float spin = 0;        // angle of the records (radians)
+  float spinSpeed = 0;   // they turn while music plays and coast to a stop when paused
+} mo;
+
+void tick(bool playing) {
+  uint32_t now = millis();
+  float dt = mo.last ? (now - mo.last) / 1000.0f : 0;
+  if (dt > 0.25f) dt = 0.25f;
+  mo.last = now;
+  mo.dt = dt;
+  mo.spinSpeed += ((playing ? 0.6f : 0.0f) - mo.spinSpeed) * (1 - expf(-dt * 2.0f));   // ~10 s a turn
+  mo.spin += mo.spinSpeed * dt;
+  if (mo.spin > 6.2832f) mo.spin -= 6.2832f;
+}
+
+// ---- Colour of the record label: the song's accent, fading from the previous one ---------
 RGB accent{139, 92, 246};
-RGB accentHi{170, 140, 255};   // brighter version for the progress bar
+RGB accFrom{139, 92, 246}, accTo{139, 92, 246};
+uint32_t accAt = 0;
 
-void setAccent(uint32_t acc) {
-  accent = rgb(acc ? acc : DEFAULT_ACCENT);
-  accentHi = accent;
-  for (int i = 0; i < 6 && luma(accentHi) < 125; i++) accentHi = mix(accentHi, WHITE, 0.2f);
+void setAccentTarget(uint32_t acc) {
+  RGB n = rgb(acc ? acc : DEFAULT_ACCENT);
+  if (n.r == accTo.r && n.g == accTo.g && n.b == accTo.b) return;
+  accFrom = accent;
+  accTo = n;
+  accAt = millis();
 }
 
-// Pick background colours from an accent colour so any cover art gives a dark, readable screen.
-void accentGradient(RGB a) {
-  float L = max(luma(a), 1.0f);
-  float mx = max(1, max((int)a.r, max((int)a.g, (int)a.b)));
-  setGradient(scale(a, min(46.0f / L, 88.0f / mx)), scale(a, min(9.0f / L, 20.0f / mx)));
-}
-
-void applyTrackTheme(uint32_t acc) {
-  setAccent(acc);
-  if (cfg.theme == 2) setBlack();
-  else if (cfg.theme == 0 && bgImgOk) useImage();
-  else accentGradient(accent);
-}
-
-void applyNeutralTheme() {     // clock, waiting: dark blue-grey, tinted by the last song
-  if (cfg.theme == 2) { setBlack(); return; }
-  setGradient(mix(RGB{24, 27, 38}, accent, 0.16f), RGB{6, 7, 11});
-}
+void updateAccent() { accent = mix(accFrom, accTo, accAt ? smooth((millis() - accAt) / 900.0f) : 1); }
 
 // ---- Cover art ----------------------------------------------------------------------
 uint16_t artBig[ART_BIG * ART_BIG];
-uint16_t artSmall[ART_SMALL * ART_SMALL];
 bool hasArt = false;
+uint32_t artAt = 0;    // the cover arrived (it fades in)
+uint32_t songAt = 0;   // a new song started
 
-void artReady() {   // halve the received cover for the header (2x2 average)
-  for (int y = 0; y < ART_SMALL; y++)
-    for (int x = 0; x < ART_SMALL; x++) {
-      int r = 0, g = 0, b = 0;
-      for (int k = 0; k < 4; k++) {
-        RGB c = from565(artBig[(2 * y + (k >> 1)) * ART_BIG + 2 * x + (k & 1)]);
-        r += c.r; g += c.g; b += c.b;
-      }
-      artSmall[y * ART_SMALL + x] = to565({uint8_t(r / 4), uint8_t(g / 4), uint8_t(b / 4)});
-    }
-  hasArt = true;
-}
+float artFade() { return hasArt ? smooth((millis() - artAt) / 350.0f) : 0; }
 
-void coverOrPlaceholder(LGFX_Sprite& s, int oy, int sh, int x, int y, int size, int radius, bool big) {
-  if (hasArt) {
-    shadow(s, oy, sh, x, y, size, radius, big ? 12 : 5, big ? 0.6f : 0.4f);
-    picture(s, oy, sh, x, y, size, big ? artBig : artSmall, radius);
-  } else {
-    RGB ph = mix(bgAt(y + size / 2), accent, 0.45f);
-    s.fillSmoothRoundRect(x, y - oy, size, size, radius, u32(ph));
-    noteIcon(s, x + size / 2, y + size / 2 - oy, size / 2, mix(ph, WHITE, 0.8f));
+void drawPicture(Canvas& c) {
+  if (!S.pic) return;
+  if (!S.white) {
+    if (c.hits(ROSE_Y, ROSE_Y + ROSE_SIZE)) pictureExact(c, ROSE_X, ROSE_Y, ROSE_SIZE, rose_px);
+    return;
   }
+  if (!c.hits(CY - 40, CY + 40)) return;
+  vinyl(c, VIN_X, CY, DISC_R, 12);
+  RGB label = hasArt ? accent : RGB{150, 150, 156};
+  fillCircle(c, VIN_X, CY, 12, label);
+  const float ca = cosf(mo.spin), sa = sinf(mo.spin);
+  auto rot = [&](float x, float y, float& ox, float& oy) { ox = VIN_X + ca * x - sa * y; oy = CY + sa * x + ca * y; };
+  float ax, ay, bx, by;                                 // two printed lines on the label: you see it turn
+  rot(-5, -6, ax, ay); rot(5, -6, bx, by);
+  line(c, ax, ay, bx, by, 1.4f, WHITE, 0.85f);
+  rot(-3.5f, -3, ax, ay); rot(3.5f, -3, bx, by);
+  line(c, ax, ay, bx, by, 1.2f, WHITE, 0.6f);
+  fillCircle(c, VIN_X, CY, 1.8f, S.bg);                 // the spindle hole
+  if (hasArt) disc(c, DISC_X, CY, DISC_R, artBig, ART_BIG, mo.spin, artFade());
 }
 
-// ---- Word wrapping ----------------------------------------------------------------
-static int measure(const std::string& t, size_t off, size_t len) {
-  char buf[400];
-  len = min(len, sizeof(buf) - 1);
-  memcpy(buf, t.data() + off, len);
-  buf[len] = 0;
-  return lcd.textWidth(buf, M.font);
+// ---- The line being sung --------------------------------------------------------------
+// Laid out once when it becomes the current line: every word gets its place and the moment
+// it's sung, then it only fills in. A line too long for the room is cut into pages - short
+// blocks, like the phrases of a lyric video - and each page takes the place of the one
+// before when its first word is sung. A word too wide for the room is split with a hyphen,
+// so the text keeps its size.
+struct Piece {         // one word (or part of a split one)
+  uint16_t off, len;   // bytes of the line's text
+  int16_t x, y;        // pen position, baseline
+  int32_t at;          // when it appears (song ms)
+  uint8_t page;
+  bool hyphen;         // a split word goes on in the next row
+};
+constexpr int MAX_PIECES = 80, MAX_PAGES = 24;
+struct Block {
+  uint32_t track = 0;
+  int line = -2;
+  int n = 0, pages = 0;
+  Piece p[MAX_PIECES];
+  int32_t pageAt[MAX_PAGES];   // when each page comes up (song ms)
+} blk;
+int curLine = -1;
+
+bool karaokeOn(const Track& tr, const Line& L) {
+  return cfg.karaoke && tr.state == LyrState::Synced && L.endMs > L.ms + 200;
 }
 
-static size_t utf8Len(unsigned char c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4; }
+// How long the line is sung for: its pages (and with "karaoke" its words) are spread over it.
+static int32_t singSpan(const Line& L, int pages) {
+  if (L.endMs > L.ms + 200) return L.endMs - L.ms;
+  return pages > 1 ? 2500 * pages : 0;   // not known: turn the pages every 2.5 s
+}
 
-static void wrapGreedy(const std::string& t, int maxW, std::vector<Row>& out) {
-  size_t n = t.size(), i = 0;
-  while (i < n) {
+// Rows on one page. Dark with the picture: no taller than the rose.
+static int rowsPerPage() {
+  if (S.white) return S.pic ? 3 : 4;
+  const Font& f = *S.font;
+  return max(2, min(6, ((S.pic ? ROSE_BOTTOM - ROSE_TOP : 216) - f.size * 72 / 100 - f.descent) / S.lineH + 1));
+}
+
+// Rows are shared out evenly over the pages: the page row r goes on, its place there, the page's rows.
+static void pageOf(int r, int rows, int pages, int& page, int& k, int& onPage) {
+  const int base = rows / pages, extra = rows % pages, big = extra * (base + 1);
+  if (r < big) page = r / (base + 1), k = r % (base + 1), onPage = base + 1;
+  else page = extra + (r - big) / base, k = (r - big) % base, onPage = base;
+}
+
+// End of the word starting at i (the next space or the end).
+static int wordEnd(const char* t, int i, int n) {
+  while (i < n && t[i] != ' ') i++;
+  return i;
+}
+
+struct Word { int off, len, w, chars; bool hyphen; };
+
+// The words of a line; one wider than maxW is split (with a hyphen).
+static int splitWords(const Line& L, const Font& f, int maxW, Word* wd) {
+  const int hyW = textWidth(f, "-", 1);
+  const char* t = L.text.data();
+  const int n = L.text.size();
+  int nw = 0;
+  for (int i = 0; i < n && nw < MAX_PIECES;) {
     while (i < n && t[i] == ' ') i++;
-    if (i >= n) break;
-    size_t start = i, fit = i;
-    int fitW = 0;
-    size_t j = i;
-    while (j < n) {
-      size_t k = j;
-      while (k < n && t[k] == ' ') k++;
-      size_t e = k;
-      while (e < n && t[e] != ' ') e++;
-      if (k >= n) break;
-      int w = measure(t, start, e - start);
-      if (w > maxW) break;
-      fit = e; fitW = w; j = e;
+    const int j = wordEnd(t, i, n);
+    while (i < j && nw < MAX_PIECES) {
+      const int len = textWidth(f, t + i, j - i) > maxW ? splitWord(f, t + i, j - i, maxW) : j - i;
+      const bool hy = i + len < j && t[i + len - 1] != '-';
+      wd[nw++] = {i, len, textWidth(f, t + i, len) + (hy ? hyW : 0), charCount(t + i, len), hy};
+      i += len;
     }
-    if (fit == start) {  // one word wider than the screen: cut it
-      char buf[400];
-      size_t len = min(n - start, sizeof(buf) - 1);
-      memcpy(buf, t.data() + start, len);
-      buf[len] = 0;
-      lcd.setFont(M.font);
-      size_t cut = lcd.textLength(buf, maxW);
-      if (cut == 0) cut = utf8Len((unsigned char)t[start]);
-      fit = start + cut;
-      fitW = measure(t, start, cut);
-    }
-    out.push_back({(uint16_t)start, (uint16_t)(fit - start), (int16_t)fitW});
-    i = fit;
   }
+  return nw;
 }
 
-// Wrap into as few rows as possible, then even the rows out ("balanced" wrapping)
-// so a line never ends with a lonely word on its own row.
-static void wrapBalanced(const std::string& t, std::vector<Row>& out) {
-  std::vector<Row> best;
-  wrapGreedy(t, M.textW, best);
-  if (best.size() >= 2 && best.size() <= 5) {
-    int total = 0;
-    for (auto& r : best) total += r.w;
-    int lo = total / (int)best.size(), hi = M.textW;
-    std::vector<Row> tmp;
+// Greedy rows of at most w pixels: the row of each word; returns how many rows.
+static int fillRows(const Word* wd, int nw, int sp, int w, int* rowOf) {
+  int rows = 0, used = 0;
+  for (int k = 0; k < nw; k++) {
+    if (k && used + sp + wd[k].w > w) rows++, used = 0;
+    used += (used ? sp : 0) + wd[k].w;
+    rowOf[k] = rows;
+  }
+  return nw ? rows + 1 : 0;
+}
+
+// Dark: a justified column. White: centred rows of even length.
+static void layoutLine(const Track& tr, const Line& L) {
+  const Font& f = *S.font;
+  const int maxW = S.tx1 - S.tx0, sp = f.space;
+  static Word wd[MAX_PIECES];
+  int rowOf[MAX_PIECES];
+  const int nw = splitWords(L, f, maxW, wd);
+  int widest = 0;
+  for (int k = 0; k < nw; k++) widest = max(widest, wd[k].w);
+  int rowW = min(maxW, max(S.colW, widest));             // dark: the column (a long word widens it)
+  if (S.white) {                                         // the narrowest width that doesn't need more rows
+    const int rows = fillRows(wd, nw, sp, maxW, rowOf);
+    int lo = max(maxW / 2, min(maxW, widest)), hi = maxW;
     while (lo < hi) {
       int mid = (lo + hi) / 2;
-      tmp.clear();
-      wrapGreedy(t, mid, tmp);
-      if (tmp.size() <= best.size()) hi = mid; else lo = mid + 1;
+      if (fillRows(wd, nw, sp, mid, rowOf) <= rows) hi = mid; else lo = mid + 1;
     }
-    tmp.clear();
-    wrapGreedy(t, lo, tmp);
-    if (tmp.size() == best.size()) best.swap(tmp);
+    rowW = lo;
   }
-  out.insert(out.end(), best.begin(), best.end());
-}
-
-void layout(Track& tr) {
-  tr.rows.clear();
-  int y = 0;
-  for (auto& L : tr.lines) {
-    L.row0 = tr.rows.size();
-    if (L.text.empty()) {
-      L.nrows = 0;
-      L.h = M.rowH;
-    } else {
-      wrapBalanced(L.text, tr.rows);
-      L.nrows = min<size_t>(tr.rows.size() - L.row0, 255);
-      L.h = L.nrows * M.rowH;
+  const int rows = fillRows(wd, nw, sp, rowW, rowOf);
+  const int most = rowsPerPage(), pages = min(MAX_PAGES, (rows + most - 1) / most);
+  const int32_t span = singSpan(L, pages);
+  int total = 0;
+  for (int k = 0; k < nw; k++) total += wd[k].chars + 1;
+  const int x0 = S.pic ? S.tx0 : (W - rowW) / 2, cx = (S.tx0 + S.tx1) / 2;
+  blk.n = 0;
+  blk.pages = pages;
+  int before = 0;
+  for (int k = 0; k < nw;) {
+    int page, r, onPage;
+    pageOf(rowOf[k], rows, pages, page, r, onPage);
+    int e = k, sum = 0;
+    while (e < nw && rowOf[e] == rowOf[k]) sum += wd[e++].w;
+    const int words = e - k;
+    float gap = sp, x = x0;
+    if (S.white) x = cx - (sum + sp * (words - 1)) / 2.0f;
+    // dark: justified - the spaces stretch so the row fills the column (not a page's last row, not one word)
+    else if (r < onPage - 1 && words > 1) gap = float(rowW - sum) / (words - 1);
+    for (int q = k; q < e; q++) {
+      const int32_t at = L.ms + int32_t((int64_t)span * before / max(1, total));
+      if (r == 0 && q == k) blk.pageAt[page] = page ? at : L.ms;
+      Piece& p = blk.p[blk.n++];
+      p.off = wd[q].off;
+      p.len = wd[q].len;
+      p.hyphen = wd[q].hyphen;
+      p.x = int16_t(lroundf(x));
+      p.y = int16_t(baselineOf(f, S.lineH, r, onPage));
+      p.at = karaokeOn(tr, L) ? at : blk.pageAt[page];
+      p.page = page;
+      before += wd[q].chars + 1;
+      x += wd[q].w + gap;
     }
-    L.y = y;
-    y += L.h + M.lineGap;
+    k = e;
   }
-  tr.docH = y;
 }
 
-// ---- Scroll animation ------------------------------------------------------------
-// When the line changes, every line glides up; lines below the new one start a little
-// later each, so the list moves like a soft wave instead of a block.
-struct Scroll {
-  int cur = -1, prev = -1;
-  float from = 0, to = 0;      // document y shown at the anchor
-  uint32_t start = 0;
-  bool running = false, stagger = false;
-  float t = 1;                 // 0..1 progress of the current transition (colours)
-} scroll;
-
-float targetTop(const Track& tr, int idx) {
-  if (tr.lines.empty()) return 0;
-  if (idx < 0) return tr.lines[0].y - M.anchorY - M.rowH;  // before the first line
-  const Line& L = tr.lines[idx];
-  return L.y + L.h * 0.5f - M.anchorY;
+void buildBlock(const Track& tr, int i) {
+  blk.track = tr.id;
+  blk.line = i;
+  blk.n = 0;
+  if (i >= 0 && i < (int)tr.lines.size() && !tr.lines[i].text.empty()) layoutLine(tr, tr.lines[i]);
 }
 
-float lineTop(int i) {
-  if (!scroll.running) return scroll.to;
-  float el = millis() - scroll.start;
-  float d = scroll.stagger ? constrain(i - scroll.cur + 1, 0, 4) * (float)SCROLL_STAGGER_MS : 0;
-  return scroll.from + (scroll.to - scroll.from) * easeOut((el - d) / SCROLL_ANIM_MS);
-}
-
-void jumpTo(const Track& tr, int idx) {
-  scroll.cur = idx;
-  scroll.prev = -2;
-  scroll.from = scroll.to = targetTop(tr, idx);
-  scroll.running = false;
-  scroll.t = 1;
-}
-
-void animateTo(const Track& tr, int idx) {
-  if (idx == scroll.cur) return;
-  float from = lineTop(idx);
-  scroll.stagger = idx > scroll.cur;   // only when moving forward (no overlaps)
-  scroll.prev = scroll.cur;
-  scroll.cur = idx;
-  scroll.from = from;
-  scroll.to = targetTop(tr, idx);
-  scroll.start = millis();
-  scroll.running = true;
-  scroll.t = 0;
-}
-
-// Returns true while something moved (the lyrics area needs a redraw).
-bool stepScroll() {
-  if (!scroll.running) return false;
-  float el = millis() - scroll.start;
-  scroll.t = clamp01(el / SCROLL_ANIM_MS);
-  if (el >= SCROLL_ANIM_MS + 4 * SCROLL_STAGGER_MS) { scroll.running = false; scroll.t = 1; }
-  return true;
-}
-
-// ---- Long titles scroll sideways -------------------------------------------------
-struct Marquee {
-  int textW = 0;
-  uint32_t t0 = 0;
-  int offset(int box) const {
-    if (textW <= box) return 0;
-    const uint32_t pause = 2500;
-    const float speed = 26.0f;  // px per second
-    int cycle = textW + 48;
-    uint32_t cycleMs = pause + uint32_t(cycle * 1000.0f / speed);
-    uint32_t m = (millis() - t0) % cycleMs;
-    return m < pause ? 0 : int((m - pause) * speed / 1000.0f);
+void drawLine(Canvas& c, const Track& tr, int32_t pos, bool playing) {
+  if (blk.track != tr.id || blk.line != curLine || !blk.n) return;
+  const char* t = tr.lines[curLine].text.data();
+  const Font& f = *S.font;
+  int page = 0;
+  for (int k = blk.pages - 1; k > 0; k--)
+    if (pos + LYRICS_LEAD_MS >= blk.pageAt[k]) { page = k; break; }
+  const float dim = playing ? 1.0f : 0.6f;
+  for (int k = 0; k < blk.n; k++) {   // each word fades in when it's sung
+    const Piece& p = blk.p[k];
+    float a = p.page == page ? smooth((pos - p.at + 60) / 240.0f) * dim : 0;
+    if (a <= 0) continue;
+    int x = drawText(c, f, t + p.off, p.len, p.x, p.y, S.ink, a);
+    if (p.hyphen) drawText(c, f, "-", 1, x, p.y, S.ink, a);
   }
-  bool active(int box) const { return textW > box; }
-} mqTitle, mqArtist;
+}
 
-// ---- Toast: a short message in a pill -------------------------------------------
+// ---- Song title (before the singing starts, in long instrumental parts, no lyrics) -------
+struct Info { bool on = false; float alpha = 0; const char* status = nullptr; } info;
+
+void computeInfo(const Track& tr, int32_t pos) {
+  info.on = false;
+  info.status = nullptr;
+  const uint32_t now = millis();
+  float a = smooth((now - songAt) / 400.0f);
+  switch (tr.state) {
+    case LyrState::Loading: info.status = "looking for lyrics"; break;
+    case LyrState::None: info.status = "no lyrics for this song"; break;
+    case LyrState::Instrumental: info.status = "instrumental"; break;
+    default: {
+      if (tr.lines.empty()) break;
+      int first = 0;
+      while (first < (int)tr.lines.size() && tr.lines[first].text.empty()) first++;
+      if (curLine >= 0 && curLine < (int)tr.lines.size() && !tr.lines[curLine].text.empty()) return;
+      int32_t next = curLine + 1 < (int)tr.lines.size() ? tr.lines[curLine + 1].ms : tr.durMs;
+      if (curLine < first) {                            // the intro: until just before the first words
+        a = fminf(a, smooth((tr.lines[first < (int)tr.lines.size() ? first : 0].ms - 500 - pos) / 300.0f));
+      } else {                                          // a long instrumental part
+        int32_t from = curLine >= 0 ? tr.lines[curLine].ms : 0;
+        if (next - from < 7000) return;
+        a = smooth((pos - from - 1500) / 400.0f) * smooth((next - 800 - pos) / 300.0f);
+      }
+      if (a <= 0) return;
+    }
+  }
+  info.on = true;
+  info.alpha = a;
+}
+
+void drawInfo(Canvas& c, const Track& tr) {
+  if (!info.on) return;
+  const Font& f = S.white ? font_white : font_dark;
+  const char* title = tr.title.empty() ? "Unknown title" : tr.title.c_str();
+  const char* artist = tr.artist.c_str();
+  const int areaW = S.tx1 - S.tx0, lineH = f.size * 6 / 5;
+  // up to two rows of title, one of artist, one of status (cut to fit)
+  int tl = strlen(title), al = strlen(artist);
+  int t1 = textWidth(f, title, tl) > areaW ? fitBytes(f, title, tl, areaW) : tl;
+  if (t1 < tl) {                                      // break the title at a space if possible
+    int k = t1;
+    while (k > 0 && title[k] != ' ') k--;
+    if (k > 0) t1 = k;
+  }
+  const char* t2 = title + t1;
+  while (*t2 == ' ') t2++;
+  int t2l = strlen(t2);
+  if (t2l) t2l = textWidth(f, t2, t2l) > areaW ? fitBytes(f, t2, t2l, areaW) : t2l;
+  int a1 = textWidth(font_small, artist, al) > areaW ? fitBytes(font_small, artist, al, areaW) : al;
+  // rows: title (1-2, big), artist (small), status (small, after a little gap); centred as a block
+  const int rows = 1 + (t2l ? 1 : 0), smallH = 18;
+  const int blockH = rows * lineH + (al ? smallH : 0) + (info.status ? smallH + 6 : 0);
+  const int top = hangs() ? HANG_Y - (lineH - f.size * 72 / 100) / 2 : CY - blockH / 2, cx = (S.tx0 + S.tx1) / 2;
+  auto put = [&](const Font& ff, const char* s, int len, int rowTop, int rowH, RGB col) {
+    int x = hangs() ? S.tx0 : cx - textWidth(ff, s, len) / 2;
+    drawText(c, ff, s, len, x, rowTop + (rowH + ff.size * 72 / 100) / 2, col, info.alpha);
+  };
+  int y = top;
+  put(f, title, t1, y, lineH, S.ink);
+  y += lineH;
+  if (t2l) put(f, t2, t2l, y, lineH, S.ink), y += lineH;
+  if (al) put(font_small, artist, a1, y, smallH, S.soft), y += smallH;
+  if (info.status) put(font_small, info.status, strlen(info.status), y + 6, smallH, S.faint);
+}
+
+// ---- Toast: a short message in a pill at the bottom ------------------------------
 struct Toast {
   char text[80] = "";
-  uint32_t until = 0;
-  int x = 0, y = 0, w = 0, h = 26;
+  uint32_t at = 0, until = 0;
+  int w = 0;
   bool on = false;
 } toast;
 
-void showToast(const char* m, uint32_t ms, bool trackScreen) {
+void showToast(const char* m, uint32_t ms, bool) {
   strlcpy(toast.text, m, sizeof toast.text);
-  toast.w = min(W - 16, textW(&fSmall, toast.text) + 30);
-  toast.x = (W - toast.w) / 2;
-  toast.y = trackScreen ? M.lyrY + M.lyrH - toast.h - 8 : H - toast.h - 14;
-  toast.until = millis() + ms;
+  toast.w = min(W - 16, textWidth(font_small, toast.text) + 28);
+  toast.at = millis();
+  toast.until = toast.at + ms;
   toast.on = true;
 }
 
-bool toastVisible(uint32_t now) {
-  if (toast.on && (int32_t)(now - toast.until) >= 0) toast.on = false;
-  return toast.on;
-}
-
-void drawToast(LGFX_Sprite& s, int oy) {
-  if (!toast.on) return;
-  RGB fill = mix(bgAt(toast.y + toast.h / 2), RGB{10, 11, 16}, 0.8f);
-  s.fillSmoothRoundRect(toast.x - 1, toast.y - 1 - oy, toast.w + 2, toast.h + 2, toast.h / 2 + 1, u32(mix(fill, WHITE, 0.18f)));
-  s.fillSmoothRoundRect(toast.x, toast.y - oy, toast.w, toast.h, toast.h / 2, u32(fill));
-  s.setClipRect(toast.x + 10, max(0, toast.y - oy), toast.w - 20, toast.h);
-  text(s, &fSmall, toast.text, W / 2, toast.y + 17 - oy, WHITE, textdatum_t::baseline_center);
-}
-
-// ---- Header and footer -------------------------------------------------------------
-void drawHeader(LGFX_Sprite& s, int oy, int sh, const Track& tr) {
-  coverOrPlaceholder(s, oy, sh, HDR_ART_X, HDR_ART_Y, ART_SMALL, HDR_ART_R, false);
-  clipTo(s, oy, sh, TITLE_X, 0, W - 10, M.headerH);
-  const char* title = tr.title.empty() ? "Unknown title" : tr.title.c_str();
-  int off = mqTitle.offset(MQ_BOX);
-  text(s, &fTitle, title, TITLE_X - off, 26 - oy, WHITE);
-  if (off > 0) text(s, &fTitle, title, TITLE_X - off + mqTitle.textW + 48, 26 - oy, WHITE);
-  RGB ac = mix(bgAt(40), WHITE, 0.62f);
-  off = mqArtist.offset(MQ_BOX);
-  text(s, &fSmall, tr.artist.c_str(), TITLE_X - off, 45 - oy, ac);
-  if (off > 0) text(s, &fSmall, tr.artist.c_str(), TITLE_X - off + mqArtist.textW + 48, 45 - oy, ac);
-  s.setClipRect(0, 0, W, sh);
-}
-
-void fmtTime(int32_t ms, char* out, size_t n) {
-  int32_t s = ms / 1000;
-  if (s >= 3600) snprintf(out, n, "%d:%02d:%02d", int(s / 3600), int(s / 60 % 60), int(s % 60));
-  else snprintf(out, n, "%d:%02d", int(s / 60), int(s % 60));
-}
-
-void drawFooter(LGFX_Sprite& s, int oy, const Track& tr, int32_t pos, bool playing) {
-  if (cfg.layout == 1) {  // lyrics only: a thin progress line along the bottom edge
-    int y = H - 3 - oy;
-    s.fillRect(0, y, W, 3, u32(mix(bgAt(H - 2), WHITE, 0.12f)));
-    if (tr.durMs > 0) s.fillRect(0, y, int((int64_t)W * min(pos, tr.durMs) / tr.durMs), 3, u32(accentHi));
-    return;
-  }
-  char a[16], b[20];
-  fmtTime(pos, a, sizeof a);
-  if (tr.durMs > 0) {
-    char d[16];
-    fmtTime(tr.durMs, d, sizeof d);
-    snprintf(b, sizeof b, tr.state == LyrState::Plain ? "~%s" : "%s", d);
-  } else {
-    strcpy(b, "--:--");
-  }
-  const int fy = M.footY;
-  RGB tc = mix(bgAt(fy + 12), WHITE, 0.55f);
-  int base = fy + 17 - oy;
-  text(s, &fSmall, a, 10, base, tc);
-  text(s, &fSmall, b, W - 10, base, tc, textdatum_t::baseline_right);
-
-  int x0 = 10 + textW(&fSmall, a) + 10, x1 = W - 10 - textW(&fSmall, b) - 10;
-  int cy = fy + 12 - oy;
-  s.fillSmoothRoundRect(x0, cy - 2, x1 - x0, 4, 2, u32(mix(bgAt(fy + 12), WHITE, 0.16f)));
-  if (tr.durMs > 0 && x1 > x0) {
-    int fx = x0 + int((int64_t)(x1 - x0) * min(pos, tr.durMs) / tr.durMs);
-    if (fx - x0 >= 4) s.fillSmoothRoundRect(x0, cy - 2, fx - x0, 4, 2, u32(accentHi));
-    if (playing) {
-      s.fillSmoothCircle(fx, cy, 5, u32(WHITE));
-    } else {  // paused: the knob becomes a pause sign
-      s.fillSmoothCircle(fx, cy, 7, u32(mix(bgAt(fy), WHITE, 0.95f)));
-      pauseIcon(s, fx, cy, 7, bgAt(fy + 12));
-    }
-  }
-}
-
-// ---- Lyrics ------------------------------------------------------------------------
-float edgeFade(int cy) {
-  int d = min(cy - M.lyrY, M.lyrY + M.lyrH - cy);
-  return smooth(d / float(M.fadePx));
-}
-
-// Brightness of line i during a line change: the new line brightens from where it was,
-// the old one dims. `target` is what the current line ends up at.
-float lineK(int i, bool playing, float target = -1) {
-  const float active = target >= 0 ? target : (playing ? 1.0f : 0.8f);
-  const float t = smooth(scroll.t);
-  if (i == scroll.cur) {
-    if (scroll.prev == -2) return active;
-    float from = i > scroll.prev ? K_FUTURE : K_PAST;
-    return from + (active - from) * t;
-  }
-  if (i == scroll.prev) {
-    float to = i < scroll.cur ? K_PAST : K_FUTURE;
-    float was = playing ? 1.0f : 0.8f;
-    return was + (to - was) * t;
-  }
-  return i < scroll.cur ? K_PAST : K_FUTURE;
-}
-
-bool karaokeOn(const Track& tr, const Line& L) {
-  return cfg.karaoke && tr.state == LyrState::Synced && L.nrows && L.endMs > L.ms + 200;
-}
-
-// How many pixels of line i are "sung" at pos (rows fill one after another).
-int sungPx(const Track& tr, const Line& L, int32_t pos) {
-  int total = 0;
-  for (int r = 0; r < L.nrows; r++) total += tr.rows[L.row0 + r].w;
-  float p = clamp01((pos - L.ms) / float(L.endMs - L.ms));
-  return int(p * total);
-}
-
-void centerMsg(LGFX_Sprite& s, int oy, const char* big, const char* small, RGB c) {
-  int cy = M.lyrY + M.lyrH / 2 - 8;
-  text(s, &fTitle, big, W / 2, cy - oy, c, textdatum_t::baseline_center);
-  if (small && *small) text(s, &fSmall, small, W / 2, cy + 22 - oy, mix(bgAt(cy), c, 0.6f), textdatum_t::baseline_center);
-}
-
-// Lyrics-only layout, no lines to show: a "now playing" card with the big cover.
-void infoCard(LGFX_Sprite& s, int oy, int sh, const Track& tr, const char* status) {
-  const int ay = M.lyrY + 22;
-  coverOrPlaceholder(s, oy, sh, W / 2 - ART_BIG / 2, ay, ART_BIG, 12, true);
-  const char* title = tr.title.empty() ? "Unknown title" : tr.title.c_str();
-  int tw = textW(&fTitle, title);
-  int ty = ay + ART_BIG + 30;
-  if (tw <= W - 24) text(s, &fTitle, title, W / 2, ty - oy, WHITE, textdatum_t::baseline_center);
-  else text(s, &fTitle, title, 12, ty - oy, WHITE);
-  text(s, &fSmall, tr.artist.c_str(), W / 2, ty + 20 - oy, mix(bgAt(ty + 14), WHITE, 0.62f), textdatum_t::baseline_center);
-  if (status) text(s, &fSmall, status, W / 2, ty + 42 - oy, mix(bgAt(ty + 36), WHITE, 0.42f), textdatum_t::baseline_center);
-}
-
-void drawLyrics(LGFX_Sprite& s, int oy, int sh, const Track& tr, int32_t pos, bool playing) {
-  const int zy0 = M.lyrY, zy1 = M.lyrY + M.lyrH;
-  clipTo(s, oy, sh, 0, zy0, W, zy1);
-  RGB soft = mix(bgAt(zy0 + M.lyrH / 2), WHITE, 0.75f);
-  const bool card = cfg.layout == 1;
-  switch (tr.state) {
-    case LyrState::Loading: {
-      float p = fmodf(millis() / 900.0f, 1.34f);
-      if (card) {
-        infoCard(s, oy, sh, tr, nullptr);
-        dots(s, W / 2, M.lyrY + 22 + ART_BIG + 70 - oy, p, mix(bgAt(zy1 - 30), WHITE, 0.2f), soft);
-      } else {
-        centerMsg(s, oy, "Looking for lyrics", nullptr, soft);
-        dots(s, W / 2, zy0 + M.lyrH / 2 + 18 - oy, p, mix(bgAt(zy0 + 90), WHITE, 0.2f), soft);
-      }
-      return;
-    }
-    case LyrState::None:
-      if (card) infoCard(s, oy, sh, tr, "No lyrics for this song");
-      else centerMsg(s, oy, "No lyrics for this song", "Add them in the control panel", soft);
-      return;
-    case LyrState::Instrumental:
-      if (card) { infoCard(s, oy, sh, tr, "Instrumental"); return; }
-      noteIcon(s, W / 2, zy0 + M.lyrH / 2 - 22 - oy, 26, soft);
-      centerMsg(s, oy - 20, "Instrumental", nullptr, soft);
-      return;
-    default:
-      break;
-  }
-  if (tr.lines.empty()) return;
-
-  const int x = cfg.align == 1 ? M.padX : W / 2;
-  const textdatum_t datum = cfg.align == 1 ? textdatum_t::baseline_left : textdatum_t::baseline_center;
-  char buf[400];
-  for (int i = 0; i < (int)tr.lines.size(); i++) {
-    const Line& L = tr.lines[i];
-    int ly = zy0 + L.y - (int)lroundf(lineTop(i));       // screen y of this line
-    if (ly > oy + sh + 12) break;
-    if (ly + L.h < oy - 12) continue;
-    if (L.nrows == 0) {                                  // instrumental gap: dots
-      if (i != scroll.cur) continue;
-      int32_t next = (i + 1 < (int)tr.lines.size()) ? tr.lines[i + 1].ms : tr.durMs;
-      float p = next > L.ms ? (pos - L.ms) / float(next - L.ms) : 0;
-      int cy = ly + M.rowH / 2;
-      RGB bg = bgAt(cy);
-      float f = edgeFade(cy);
-      int cx = cfg.align == 1 ? M.padX + 15 : W / 2;
-      dots(s, cx, cy - oy, p, mix(bg, mix(bg, WHITE, 0.25f), f), mix(bg, WHITE, f), playing);
-      continue;
-    }
-    const bool fill = i == scroll.cur && karaokeOn(tr, L);
-    int sung = fill ? sungPx(tr, L, pos) : 0;
-    float k = lineK(i, playing);
-    // the part not sung yet stays dimmer; it brightens from the old level like the rest
-    float kUnsung = fill ? lineK(i, playing, playing ? K_UNSUNG : 0.55f) : 0;
-    for (int r = 0; r < L.nrows; r++) {
-      const Row& R = tr.rows[L.row0 + r];
-      int ry = ly + r * M.rowH;
-      int rowSung = sung;
-      sung = max(0, sung - R.w);
-      if (ry > oy + sh + 10 || ry + M.rowH < oy - 10) continue;
-      float fade = edgeFade(ry + M.rowH / 2);
-      if (fade < 0.12f) continue;  // practically invisible; drawing it only leaves dark specks
-      size_t len = min<size_t>(R.len, sizeof(buf) - 1);
-      memcpy(buf, L.text.data() + R.off, len);
-      buf[len] = 0;
-      RGB bg = bgAt(ry + M.rowBase - 7);
-      RGB c = mix(bg, mix(bg, WHITE, k), fade);
-      int by = ry + M.rowBase - oy;
-      if (!fill || rowSung >= R.w) {
-        text(s, M.font, buf, x, by, c, datum);
-        continue;
-      }
-      RGB cu = mix(bg, mix(bg, WHITE, kUnsung), fade);
-      if (rowSung <= 0) {
-        text(s, M.font, buf, x, by, cu, datum);
-        continue;
-      }
-      // karaoke edge: sung | soft 4 px | not sung yet
-      int x0 = cfg.align == 1 ? x : x - R.w / 2, e = x0 + rowSung;
-      clipTo(s, oy, sh, 0, zy0, e - 2, zy1);
-      text(s, M.font, buf, x, by, c, datum);
-      clipTo(s, oy, sh, e - 2, zy0, e + 2, zy1);
-      text(s, M.font, buf, x, by, mix(cu, c, 0.5f), datum);
-      clipTo(s, oy, sh, e + 2, zy0, W, zy1);
-      text(s, M.font, buf, x, by, cu, datum);
-      clipTo(s, oy, sh, 0, zy0, W, zy1);
-    }
-  }
-}
-
-// The part of the lyrics area that animates by itself right now (karaoke fill, dots).
-int lastSung = -1;
-bool animatedBand(const Track& tr, int32_t pos, bool playing, int& a, int& b) {
-  if (tr.state == LyrState::Loading) {
-    int cy = cfg.layout == 1 ? M.lyrY + 22 + ART_BIG + 70 : M.lyrY + M.lyrH / 2 + 18;
-    a = cy - 12; b = cy + 12;
-    return true;
-  }
-  if (scroll.running || scroll.cur < 0 || scroll.cur >= (int)tr.lines.size()) return false;
-  const Line& L = tr.lines[scroll.cur];
-  int ly = M.lyrY + L.y - (int)lroundf(scroll.to);
-  if (L.nrows == 0) {
-    if (!playing) return false;
-    a = ly + M.rowH / 2 - 12; b = ly + M.rowH / 2 + 12;
-    return true;
-  }
-  if (!karaokeOn(tr, L)) return false;
-  int sung = sungPx(tr, L, pos);
-  if (sung == lastSung) return false;
-  lastSung = sung;
-  a = ly - 2; b = ly + L.h + 2;
-  return true;
-}
-
-void pauseBadge(LGFX_Sprite& s, int oy) {
-  const int x = W - 34, y = 8;
-  RGB f = mix(bgAt(y + 12), RGB{10, 11, 16}, 0.7f);
-  s.fillSmoothRoundRect(x, y - oy, 26, 26, 8, u32(f));
-  pauseIcon(s, x + 13, y + 13 - oy, 11, WHITE);
-}
-
-void composeTrack(LGFX_Sprite& s, int oy, int sh, const Track& tr, int32_t pos, bool playing) {
-  if (M.headerH && oy < M.headerH) drawHeader(s, oy, sh, tr);
-  if (oy < M.lyrY + M.lyrH && oy + sh > M.lyrY) {
-    drawLyrics(s, oy, sh, tr, pos, playing);
-    clipTo(s, oy, sh, 0, M.lyrY, W, M.lyrY + M.lyrH);
-    if (cfg.layout == 1 && !playing) pauseBadge(s, oy);
-    drawToast(s, oy);
-  }
-  s.setClipRect(0, 0, W, sh);
-  if (oy + sh > M.footY) drawFooter(s, oy, tr, pos, playing);
-}
-
-// ---- The "now playing" screen: redraws only what changed --------------------------
-struct TrackView {
-  bool all = true, header = false, footer = false, playingWas = false, toastWas = false;
-  int lyrA = INT_MAX, lyrB = INT_MIN;     // dirty rows inside the lyrics area
-  uint32_t lastHeaderAt = 0, lastBandAt = 0, footerKey = 0;
-  void dirty(int a, int b) { lyrA = min(lyrA, a); lyrB = max(lyrB, b); }
-  void dirtyLyrics() { dirty(M.lyrY, M.lyrY + M.lyrH); }
-} tv;
-
-void renderTrack(const Track& tr, const PlayClock& clk, bool& seekJump) {
+void drawToast(Canvas& c) {
   const uint32_t now = millis();
-  const int32_t pos = clk.now();
-  const bool hasLines = (tr.state == LyrState::Synced || tr.state == LyrState::Plain) && !tr.lines.empty();
+  if (toast.on && (int32_t)(now - toast.until) >= 0) toast.on = false;
+  if (!toast.on || !c.hits(H - 40, H - 10)) return;
+  float a = smooth((now - toast.at) / 200.0f) * smooth((int32_t)(toast.until - now) / 220.0f);
+  const float x = (W - toast.w) / 2.0f, y = H - 38;
+  fillRoundRect(c, x, y, toast.w, 24, 12, S.white ? RGB{232, 232, 236} : RGB{34, 34, 38}, a);
+  text(c, font_small, toast.text, W / 2, int(y) + 16, S.ink, a, CENTER);
+}
 
+// ---- The "now playing" screen ------------------------------------------------------
+void renderTrack(const Track& tr, const PlayClock& clk, bool& seekJump) {
+  const int32_t pos = clk.now();
+  const bool playing = clk.playing;
+  tick(playing);
+  updateAccent();
+  const bool hasLines = (tr.state == LyrState::Synced || tr.state == LyrState::Plain) && !tr.lines.empty();
   if (hasLines) {
     int32_t t = pos + LYRICS_LEAD_MS;
     int idx = lineIndexAt(tr.lines, t);
-    int cur = scroll.cur;
     // Ignore tiny backwards jitter right after a line change.
-    if (!seekJump && idx < cur && cur < (int)tr.lines.size() && tr.lines[cur].ms - t < 900) idx = cur;
-    if (idx != cur) {
-      if (seekJump || abs(idx - cur) > 3) jumpTo(tr, idx);
-      else animateTo(tr, idx);
-      lastSung = -1;
-      tv.dirtyLyrics();
-    }
+    if (!seekJump && idx < curLine && curLine < (int)tr.lines.size() && tr.lines[curLine].ms - t < 900) idx = curLine;
+    curLine = idx;
+    if (blk.track != tr.id || blk.line != curLine) buildBlock(tr, curLine);
+  } else {
+    curLine = -1;
   }
   seekJump = false;
-  if (stepScroll()) tv.dirtyLyrics();
-  int a, b;
-  if (now - tv.lastBandAt >= 33 && animatedBand(tr, pos, clk.playing, a, b)) {
-    tv.lastBandAt = now;
-    tv.dirty(a, b);
-  }
-  if (M.headerH && (mqTitle.active(MQ_BOX) || mqArtist.active(MQ_BOX)) && now - tv.lastHeaderAt >= 40) tv.header = true;
-
-  // Footer: when the shown second or the progress bar pixel changes.
-  uint32_t key = (uint32_t)(pos / 1000) * 2 + (clk.playing ? 1 : 0);
-  if (tr.durMs > 0) key ^= (uint32_t)((int64_t)pos * W / tr.durMs) << 20;
-  if (key != tv.footerKey) { tv.footerKey = key; tv.footer = true; }
-  if (clk.playing != tv.playingWas) { tv.playingWas = clk.playing; tv.dirtyLyrics(); tv.footer = true; }
-  bool t = toastVisible(now);
-  if (t != tv.toastWas) { tv.toastWas = t; tv.dirty(toast.y - 2, toast.y + toast.h + 2); }
-
-  if (tv.all) {
-    applyTrackTheme(tr.accent);
-    tv.all = false;
-    tv.header = tv.footer = true;
-    tv.dirtyLyrics();
-  }
-  auto draw = [&](LGFX_Sprite& s, int oy, int sh) { composeTrack(s, oy, sh, tr, pos, clk.playing); };
-  if (tv.header && M.headerH) {
-    tv.lastHeaderAt = now;
-    renderRegion(0, M.headerH, draw);
-  }
-  tv.header = false;
-  if (tv.lyrB > tv.lyrA) {
-    int y0 = max(tv.lyrA, M.lyrY), y1 = min(tv.lyrB, M.lyrY + M.lyrH);
-    renderRegion(y0, y1 - y0, draw);
-  }
-  tv.lyrA = INT_MAX;
-  tv.lyrB = INT_MIN;
-  if (tv.footer) renderRegion(M.footY, M.footH, draw);
-  tv.footer = false;
+  computeInfo(tr, pos);
+  setBackground(S.bg);
+  renderFrame([&](Canvas& c) {
+    drawPicture(c);
+    if (hasLines) drawLine(c, tr, pos, playing);
+    drawInfo(c, tr);
+    drawToast(c);
+  });
 }
 
 // ---- Clock screen ------------------------------------------------------------------
-struct IdleView { bool all = true; int32_t minute = -2; bool toastWas = false; } iv;
+struct ClockAnim { char shown[8] = ""; char prev[8] = ""; uint32_t at = 0; } ck;
+constexpr int CLOCK_BASE = 128;
 
-void renderIdle(const WallClock& wc, const Track& last) {
+void renderIdle(const WallClock& wc, const Track&) {
+  tick(false);
   int32_t sec = wc.now();
-  int32_t minute = sec < 0 ? -1 : sec / 60;
-  bool t = toastVisible(millis());
-  if (!iv.all && minute == iv.minute && t == iv.toastWas) return;
-  if (iv.all) applyNeutralTheme();
-  iv.all = false;
-  iv.minute = minute;
-  iv.toastWas = t;
-  char clk[8] = "--:--", ampm[4] = "";
-  if (minute >= 0) {
-    int h = minute / 60, m = minute % 60;
+  char now[8] = "--:--", ampm[4] = "";
+  if (sec >= 0) {
+    int h = sec / 3600, m = sec / 60 % 60;
     if (!cfg.clock24) {
-      strcpy(ampm, h < 12 ? "AM" : "PM");
+      strcpy(ampm, h < 12 ? "am" : "pm");
       h = h % 12 == 0 ? 12 : h % 12;
     }
-    snprintf(clk, sizeof clk, "%d:%02d", h, m);
+    snprintf(now, sizeof now, "%d:%02d", h, m);
   }
-  renderRegion(0, H, [&](LGFX_Sprite& s, int oy, int) {
-    int cw = textW(&fClock, clk), aw = ampm[0] ? textW(&fSmall, ampm) + 6 : 0;
-    int x = (W - cw - aw) / 2;
-    text(s, &fClock, clk, x, 124 - oy, WHITE);
-    if (ampm[0]) text(s, &fSmall, ampm, x + cw + 6, 124 - 38 - oy, mix(bgAt(80), WHITE, 0.6f));
-    text(s, &fTitle, wc.date, W / 2, 158 - oy, mix(bgAt(150), WHITE, 0.7f), textdatum_t::baseline_center);
-    if (!last.title.empty()) {
-      char line[120];
-      snprintf(line, sizeof line, last.artist.empty() ? "%s" : "%s  ·  %s", last.title.c_str(), last.artist.c_str());
-      RGB c = mix(bgAt(210), WHITE, 0.38f);
-      int lw = min(W - 60, textW(&fSmall, line));
-      int lx = (W - lw - 20) / 2;
-      noteIcon(s, lx + 6, 208 - oy, 14, c);
-      s.setClipRect(lx + 20, max(0, 190 - oy), lw, 30);
-      text(s, &fSmall, line, lx + 20, 213 - oy, c);
-      s.clearClipRect();
-    } else {
-      text(s, &fSmall, "Play some music on your PC", W / 2, 213 - oy, mix(bgAt(210), WHITE, 0.38f), textdatum_t::baseline_center);
+  if (strcmp(now, ck.shown)) {
+    strcpy(ck.prev, ck.shown[0] ? ck.shown : now);
+    strcpy(ck.shown, now);
+    ck.at = millis();
+  }
+  const float e = easeOut((millis() - ck.at) / 500.0f);
+  const bool roll = e < 1 && strlen(ck.prev) == strlen(ck.shown);
+  const float frac = ((millis() - wc.at) % 1000) / 1000.0f;
+  const float colon = 0.35f + 0.65f * (0.5f + 0.5f * cosf(6.2832f * frac));
+  setBackground(S.bg);
+  renderFrame([&](Canvas& c) {
+    const Font& f = font_clock;
+    const int ampmW = ampm[0] ? textWidth(font_small, ampm) + 6 : 0;
+    int pn = (W - textWidth(f, ck.shown) - ampmW) / 2, po = (W - textWidth(f, ck.prev) - ampmW) / 2;
+    const int sy0 = c.y0, sy1 = c.y1;
+    c.y0 = max(sy0, CLOCK_BASE - f.ascent - 2);   // digits change inside their own row, like a slot window
+    c.y1 = min(sy1, CLOCK_BASE + 2);
+    for (int i = 0; ck.shown[i]; i++) {
+      const Glyph* gn = glyphOf(f, (uint8_t)ck.shown[i]);
+      const Glyph* go = roll ? glyphOf(f, (uint8_t)ck.prev[i]) : gn;
+      float a = ck.shown[i] == ':' ? colon : 1.0f;
+      if (!roll || ck.shown[i] == ck.prev[i]) {
+        drawText(c, f, ck.shown + i, 1, pn, CLOCK_BASE, S.ink, a);
+      } else {
+        const int d = f.ascent + 4;
+        drawText(c, f, ck.prev + i, 1, po, CLOCK_BASE - int(d * e), S.ink, 1 - e);
+        drawText(c, f, ck.shown + i, 1, pn, CLOCK_BASE + int(d * (1 - e)), S.ink, e);
+      }
+      pn += gn ? gn->adv : f.space;
+      po += go ? go->adv : f.space;
     }
-    drawToast(s, oy);
+    c.y0 = sy0;
+    c.y1 = sy1;
+    if (ampm[0]) text(c, font_small, ampm, pn + 6, CLOCK_BASE - 44, S.soft);
+    text(c, S.white ? font_white : font_dark, wc.date, W / 2, 166, S.soft, 1, CENTER);
+    drawToast(c);
   });
 }
 
 // ---- Other screens -----------------------------------------------------------------
-void drawBootScreen(int fwVersion) {
-  setGradient({20, 22, 32}, {4, 5, 8});
-  renderRegion(0, H, [&](LGFX_Sprite& s, int oy, int) {
-    s.fillSmoothRoundRect(W / 2 - 34, 66 - oy, 68, 50, 10, u32(RGB{36, 39, 54}));
-    s.fillSmoothRoundRect(W / 2 - 22, 80 - oy, 30, 6, 3, u32(accentHi));
-    s.fillSmoothRoundRect(W / 2 - 22, 94 - oy, 44, 6, 3, u32(RGB{120, 124, 140}));
-    text(s, &fTitle, "Lyrics Display", W / 2, 150 - oy, WHITE, textdatum_t::baseline_center);
-    char v[24];
-    snprintf(v, sizeof v, "firmware %d", fwVersion);
-    text(s, &fSmall, v, W / 2, 172 - oy, {120, 124, 140}, textdatum_t::baseline_center);
+void cursor(Canvas& c, int x, int baseline, const Font& f, RGB col) {   // a blinking text cursor
+  float a = (millis() / 530) % 2 ? 0.0f : 1.0f;
+  fillRect(c, x + 2, baseline - f.size * 72 / 100, 2, f.size * 72 / 100 + 2, col, a);
+}
+
+void renderWait() {
+  tick(false);
+  setBackground(S.bg);
+  renderFrame([&](Canvas& c) {
+    const Font& f = S.white ? font_white : font_dark;
+    const char* msg = "waiting for your pc";
+    int w = textWidth(f, msg), x = (W - w) / 2;
+    drawText(c, f, msg, -1, x, 118, S.ink);
+    cursor(c, x + w, 118, f, S.ink);
+    text(c, font_small, "run pc\\start.bat and keep this cable connected", W / 2, 146, S.soft, 1, CENTER);
+    drawToast(c);
   });
 }
 
-uint32_t lastWaitAnim = 0;
-void drawWaitScreen(bool full) {
-  auto body = [](LGFX_Sprite& s, int oy, int) {
-    RGB c = mix(bgAt(120), WHITE, 0.85f);
-    noteIcon(s, W / 2, 62 - oy, 30, accentHi);
-    text(s, &fTitle, "Waiting for the PC app", W / 2, 114 - oy, WHITE, textdatum_t::baseline_center);
-    text(s, &fSmall, "Start pc\\start.bat on your computer", W / 2, 138 - oy, mix(bgAt(138), c, 0.8f), textdatum_t::baseline_center);
-    text(s, &fSmall, "and keep this USB cable connected", W / 2, 156 - oy, mix(bgAt(156), c, 0.6f), textdatum_t::baseline_center);
-    dots(s, W / 2, 190 - oy, fmodf(millis() / 700.0f, 1.34f), mix(bgAt(190), WHITE, 0.15f), accentHi);
-  };
-  if (full) {
-    applyNeutralTheme();
-    renderRegion(0, H, body);
-  } else {
-    renderRegion(176, 28, body);  // only the animated dots
-  }
+// The first ~1.5 s after power-on: the name types itself out.
+void renderBoot(uint32_t ms, int fwVersion) {
+  setBackground(S.bg);
+  char ver[24];
+  snprintf(ver, sizeof ver, "firmware %d", fwVersion);
+  renderFrame([&](Canvas& c) {
+    const Font& f = S.white ? font_white : font_dark;
+    const char* name = "lyrics display";
+    int n = strlen(name), shown = min(n, int(ms / 55)), w = textWidth(f, name), x = (W - w) / 2;
+    int pen = drawText(c, f, name, shown, x, 124, S.ink);
+    cursor(c, pen, 124, f, S.ink);
+    text(c, font_small, ver, W / 2, 150, S.soft, smooth((ms - 900.0f) / 300.0f), CENTER);
+  });
 }
 
 void drawOff() {
-  setBlack();
-  renderRegion(0, H, [](LGFX_Sprite&, int, int) {});
+  setBackground(BLACK);
+  renderFrame([](Canvas&) {});
 }
 
 void drawTestScreen() {
-  setBlack();
-  renderRegion(0, H, [](LGFX_Sprite& s, int oy, int) {
-    text(s, &fTitle, "Colour test", W / 2, 30 - oy, WHITE, textdatum_t::baseline_center);
-    struct Sw { RGB c; const char* name; } sw[5] = {{{255, 0, 0}, "RED"}, {{0, 255, 0}, "GREEN"}, {{0, 0, 255}, "BLUE"},
-                                                   {{255, 255, 255}, "WHITE"}, {{0, 0, 0}, "BLACK"}};
+  setBackground(BLACK);
+  renderFrame([](Canvas& c) {
+    text(c, font_dark, "colour test", W / 2, 32, WHITE, 1, CENTER);
+    struct Sw { RGB c; const char* name; } sw[5] = {{{255, 0, 0}, "red"}, {{0, 255, 0}, "green"}, {{0, 0, 255}, "blue"},
+                                                   {{255, 255, 255}, "white"}, {{0, 0, 0}, "black"}};
     for (int i = 0; i < 5; i++) {
-      int x = 18 + i * 60;
-      s.fillRoundRect(x, 52 - oy, 44, 44, 6, u32(sw[i].c));
-      if (i == 4) s.drawRoundRect(x, 52 - oy, 44, 44, 6, u32(RGB{110, 110, 110}));
-      text(s, &fSmall, sw[i].name, x + 22, 116 - oy, WHITE, textdatum_t::baseline_center);
+      float x = 18 + i * 60;
+      if (i == 4) fillRect(c, x - 1, 51, 46, 46, RGB{110, 110, 110});
+      fillRect(c, x, 52, 44, 44, sw[i].c);
+      text(c, font_small, sw[i].name, int(x) + 22, 116, WHITE, 1, CENTER);
     }
-    text(s, &fSmall, "Each square should match its label.", W / 2, 150 - oy, {200, 200, 200}, textdatum_t::baseline_center);
+    text(c, font_small, "each square should match its name", W / 2, 150, RGB{200, 200, 200}, 1, CENTER);
     char st[64];
-    snprintf(st, sizeof st, "Invert: %s   ·   Red/blue swap: %s", cfg.invert ? "on" : "off", cfg.bgr ? "on" : "off");
-    text(s, &fSmall, st, W / 2, 172 - oy, {200, 200, 200}, textdatum_t::baseline_center);
-    text(s, &fSmall, "Fix it in the control panel: Screen tab", W / 2, 194 - oy, {140, 140, 150}, textdatum_t::baseline_center);
-    text(s, &fSmall, "Қазақша  ·  Русский  ·  English", W / 2, 224 - oy, {140, 140, 150}, textdatum_t::baseline_center);
+    snprintf(st, sizeof st, "invert: %s   ·   red/blue swap: %s", cfg.invert ? "on" : "off", cfg.bgr ? "on" : "off");
+    text(c, font_small, st, W / 2, 172, RGB{200, 200, 200}, 1, CENTER);
+    text(c, font_small, "fix it in the control panel: Screen tab", W / 2, 194, RGB{140, 140, 150}, 1, CENTER);
+    text(c, font_small, "Қазақша  ·  Русский  ·  English", W / 2, 224, RGB{140, 140, 150}, 1, CENTER);
   });
 }
 
-// Redraw everything on the next frame (screen or settings changed).
-bool screenAll = true;   // for the screens without their own view state (waiting, off, test)
-void invalidate() {
-  tv.all = true;
-  iv.all = true;
-  screenAll = true;
-  lastSung = -1;
+// ---- Called by the protocol side ---------------------------------------------------
+void invalidate() { blk.line = -2; }   // lines or settings changed: lay the current line out again
+
+void onSong() {
+  songAt = millis();
+  hasArt = false;
+  curLine = -1;
+  invalidate();
 }
 
-bool beginFonts() {
-  wLyrics.set(font_lyrics, font_lyrics_len);
-  wLyricsL.set(font_lyrics_l, font_lyrics_l_len);
-  wTitle.set(font_title, font_title_len);
-  wSmall.set(font_small, font_small_len);
-  wClock.set(font_clock, font_clock_len);
-  return fLyrics.loadFont(&wLyrics) & fLyricsL.loadFont(&wLyricsL) & fTitle.loadFont(&wTitle) &
-         fSmall.loadFont(&wSmall) & fClock.loadFont(&wClock);
+void onLyrics() { invalidate(); }
+
+void onArt() {
+  hasArt = true;
+  artAt = millis();
 }
+
+void begin() {}
 
 }  // namespace ui

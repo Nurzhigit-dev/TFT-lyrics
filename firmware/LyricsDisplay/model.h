@@ -13,11 +13,11 @@ enum class LyrState : uint8_t { Loading, Synced, Plain, None, Instrumental };
 struct Settings {
   uint8_t magic = 0xC7;
   uint8_t version = 2;
-  uint8_t theme = 0;      // 0 blurred cover, 1 cover colour gradient, 2 black
-  uint8_t layout = 0;     // 0 cover + lyrics + progress, 1 lyrics only
+  uint8_t theme = 0;      // 0 dark, 1 white
+  uint8_t layout = 0;     // 0 picture + lyrics, 1 lyrics only
   uint8_t size = 0;       // 0 normal, 1 large
-  uint8_t align = 0;      // 0 centered, 1 left
-  uint8_t karaoke = 1;    // fill the current line as it's sung
+  uint8_t unused = 0;     // was the line alignment (kept so saved settings still load)
+  uint8_t karaoke = 1;    // words appear as they're sung
   uint8_t idle = 0;       // nothing playing: 0 clock, 1 dark screen
   uint8_t rotation = TFT_ROTATION;
   uint8_t invert = 0;     // flips TFT_INVERT
@@ -26,18 +26,10 @@ struct Settings {
   uint8_t button = 1;
 };
 
-struct Row {          // one wrapped row of a lyric line: a byte range of Line::text
-  uint16_t off, len;
-  int16_t w;
-};
-
 struct Line {
   int32_t ms = 0;     // start time in the song
-  int32_t endMs = 0;  // when the singer (probably) finishes it: drives the karaoke fill
-  std::string text;   // UTF-8, already cleaned up by the PC app
-  int16_t y = 0, h = 0;          // position in the scrolling "document"
-  uint16_t row0 = 0;             // first entry in rows[]
-  uint8_t nrows = 0;             // 0 = instrumental gap (shows animated dots)
+  int32_t endMs = 0;  // when the singer (probably) finishes it: the words are spread over this
+  std::string text;   // UTF-8, already cleaned up by the PC app; empty = instrumental gap
 };
 
 struct Track {
@@ -47,8 +39,6 @@ struct Track {
   LyrState state = LyrState::Loading;
   uint32_t accent = 0;           // RGB888
   std::vector<Line> lines;
-  std::vector<Row> rows;
-  int docH = 0;
 };
 
 // Playback clock: the PC sends the position ~2x per second, we interpolate in between.

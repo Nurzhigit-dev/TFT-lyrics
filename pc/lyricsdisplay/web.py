@@ -23,7 +23,8 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/index.html": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/app.css": ("app.css", "text/css; charset=utf-8"),
-          "/favicon.svg": ("favicon.svg", "image/svg+xml")}
+          "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+          "/rose.png": ("rose.png", "image/png")}
 # The panel shows lyrics in the same font as the ESP32 screen (tools/fonts, next to the pc folder).
 FONT_DIR = os.path.join(os.path.dirname(PC_DIR), "tools", "fonts")
 FONTS = {"/fonts/NotoSans-SemiBold.ttf", "/fonts/NotoSans-Medium.ttf", "/fonts/NotoSans-Regular.ttf"}

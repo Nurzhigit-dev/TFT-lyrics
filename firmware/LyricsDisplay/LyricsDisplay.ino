@@ -15,7 +15,8 @@
 #include "model.h"
 #include "ui.h"
 
-#define FW_VERSION 2
+#define FW_VERSION 4
+#define BOOT_MS 1500       // the logo animation after power-on
 
 // ---- Serial links -------------------------------------------------------------
 // We listen on the native USB port AND on UART0 (the "COM"/CH340 port that some
@@ -60,12 +61,11 @@ WallClock wall;
 bool seekJump = false;
 bool pcIdle = true;                 // the PC says nothing is playing
 bool everConnected = false;
+bool staticDirty = true;            // the "off" / colour test screens need drawing
 uint32_t bootAt = 0, lastMsgAt = 0, lastNeedAt = 0, testUntil = 0, saveAt = 0;
-bool bgFresh = false;               // the background belongs to this song (not the previous one)
-uint32_t bgStaleAt = 0;
 Preferences prefs;
 
-struct ImgRx { uint32_t id = 0; size_t got = 0; } artRx, bgRx;
+struct ImgRx { uint32_t id = 0; size_t got = 0; } artRx;   // the cover, while it arrives
 
 // ---- Helpers -------------------------------------------------------------------------
 LyrState parseState(const char* s) {
@@ -102,12 +102,6 @@ size_t b64decode(const char* in, uint8_t* out, size_t maxOut) {
   return n;
 }
 
-void resetMarquees() {
-  ui::mqTitle.textW = gfx::textW(&gfx::fTitle, track.title.c_str());
-  ui::mqArtist.textW = gfx::textW(&gfx::fSmall, track.artist.c_str());
-  ui::mqTitle.t0 = ui::mqArtist.t0 = millis();
-}
-
 bool connected() { return everConnected && millis() - lastMsgAt < 6000; }
 
 const char* overrideName() {
@@ -130,6 +124,7 @@ void loadSettings() {
   }
   prefs.end();
   if (ui::cfg.rotation != 1 && ui::cfg.rotation != 3) ui::cfg.rotation = TFT_ROTATION;
+  if (ui::cfg.theme > 1) ui::cfg.theme = 0;   // older firmware had three backgrounds
 }
 
 void saveSettings() {
@@ -138,13 +133,7 @@ void saveSettings() {
   prefs.end();
 }
 
-void relayoutTrack() {
-  if (!track.lines.empty()) {
-    ui::layout(track);
-    ui::jumpTo(track, lineIndexAt(track.lines, clk.now() + LYRICS_LEAD_MS));
-  }
-  resetMarquees();
-}
+void relayoutTrack() { ui::invalidate(); }
 
 // ---- Protocol (one JSON object per line, see pc/lyricsdisplay/device.py) --------------
 void onCfg(JsonDocument& d) {
@@ -157,10 +146,9 @@ void onCfg(JsonDocument& d) {
   auto num = [&](const char* key, uint8_t& field) {
     if (d[key].is<int>()) field = (uint8_t)d[key].as<int>();
   };
-  if (const char* th = d["theme"]) c.theme = !strcmp(th, "gradient") ? 1 : !strcmp(th, "black") ? 2 : 0;
+  if (const char* th = d["theme"]) c.theme = !strcmp(th, "white") ? 1 : 0;   // "dark" (anything else)
   str("layout", "lyrics", c.layout);
   str("size", "large", c.size);
-  str("align", "left", c.align);
   str("idle", "off", c.idle);
   num("karaoke", c.karaoke);
   num("inv", c.invert);
@@ -174,8 +162,8 @@ void onCfg(JsonDocument& d) {
   if (c.invert != old.invert) gfx::lcd.invertDisplay(c.invert);
   if (c.bgr != old.bgr) gfx::lcd.setBgr(c.bgr);
   ui::computeMetrics();
-  if (c.layout != old.layout || c.size != old.size || c.align != old.align) relayoutTrack();
-  ui::invalidate();
+  if (c.theme != old.theme || c.layout != old.layout || c.size != old.size || c.karaoke != old.karaoke) relayoutTrack();
+  staticDirty = true;
   if (memcmp(&old, &c, sizeof c)) saveAt = millis() + 1500;   // flash is written once things settle
 }
 
@@ -188,12 +176,8 @@ void onTrack(JsonDocument& d) {
     track = Track();
     track.id = id;
     track.accent = keep;
-    ui::hasArt = false;
     artRx = ImgRx();
-    bgRx = ImgRx();
-    bgFresh = false;
-    bgStaleAt = millis() + 4000;
-    ui::jumpTo(track, -1);
+    ui::onSong();
     clk.baseMs = 0;  // new song starts at 0:00 until the PC says otherwise
     clk.baseAt = millis();
   }
@@ -201,7 +185,10 @@ void onTrack(JsonDocument& d) {
   track.artist = (const char*)(d["ar"] | "");
   track.durMs = d["dur"] | 0;
   const char* acc = d["acc"];
-  if (acc) track.accent = strtoul(acc, nullptr, 16);
+  if (acc) {
+    track.accent = strtoul(acc, nullptr, 16);
+    ui::setAccentTarget(track.accent);
+  }
   clk.durMs = track.durMs;
 
   if (st == LyrState::Synced || st == LyrState::Plain) {
@@ -212,11 +199,8 @@ void onTrack(JsonDocument& d) {
   } else {
     track.state = st;
     track.lines.clear();
-    track.rows.clear();
+    ui::invalidate();
   }
-  resetMarquees();
-  if (newSong && ui::cfg.layout == 1 && !track.title.empty()) ui::showToast(track.title.c_str(), 2600, true);
-  ui::invalidate();
 }
 
 void onLines(JsonDocument& d) {
@@ -241,9 +225,7 @@ void onDone(JsonDocument& d) {
     pending.clear();
     pending.shrink_to_fit();
     track.state = pendingState;
-    ui::layout(track);
-    ui::jumpTo(track, lineIndexAt(track.lines, clk.now() + LYRICS_LEAD_MS));
-    ui::invalidate();
+    ui::onLyrics();
     snprintf(reply, sizeof reply, "{\"t\":\"ok\",\"id\":%lu,\"n\":%u}", (unsigned long)id, (unsigned)n);
   } else {
     snprintf(reply, sizeof reply, "{\"t\":\"nak\",\"id\":%lu,\"got\":%u}", (unsigned long)id, (unsigned)pending.size());
@@ -251,36 +233,26 @@ void onDone(JsonDocument& d) {
   sendLine(reply);
 }
 
-// Images arrive in pieces ("o" = byte offset) and only show once complete.
+// The cover arrives in pieces ("o" = byte offset) and only shows once complete.
 void onImg(JsonDocument& d) {
   uint32_t id = d["id"] | 0u;
-  const char* name = d["n"] | "";
-  const bool isArt = !strcmp(name, "art"), isBg = !strcmp(name, "bg");
   const int w = d["w"] | 0, h = d["h"] | 0;
-  if (id != track.id || (!isArt && !isBg)) return;
-  if (isArt && (w != ui::ART_BIG || h != ui::ART_BIG)) return;
-  if (isBg && (w != gfx::BG_W || h != gfx::BG_H)) return;
-  uint8_t* buf = isArt ? (uint8_t*)ui::artBig : (uint8_t*)gfx::bgImg;
-  const size_t total = isArt ? sizeof(ui::artBig) : sizeof(gfx::bgImg);
-  ImgRx& rx = isArt ? artRx : bgRx;
+  if (id != track.id || strcmp(d["n"] | "", "art") || w != ui::ART_BIG || h != ui::ART_BIG) return;
+  uint8_t* buf = (uint8_t*)ui::artBig;
+  const size_t total = sizeof(ui::artBig);
+  ImgRx& rx = artRx;
   size_t o = d["o"] | 0;
   if (o == 0) { rx.id = id; rx.got = 0; }
   if (rx.id != id || o != rx.got || o >= total) return;  // a piece went missing: the PC sends it all again
+  if (o == 0) ui::hasArt = false;                        // don't show a half-overwritten cover
   rx.got += b64decode(d["d"] | "", buf + o, total - o);
   if (const char* acc = d["acc"]) {
-    uint32_t a = strtoul(acc, nullptr, 16);
-    if (a != track.accent) { track.accent = a; ui::invalidate(); }
+    track.accent = strtoul(acc, nullptr, 16);
+    ui::setAccentTarget(track.accent);
   }
   if (rx.got < total) return;
   rx = ImgRx();
-  if (isArt) {
-    ui::artReady();
-  } else {
-    gfx::unpackImage();
-    gfx::bgImgOk = true;
-    bgFresh = true;
-  }
-  ui::invalidate();
+  ui::onArt();
 }
 
 void onPos(JsonDocument& d) {
@@ -302,11 +274,7 @@ void onPos(JsonDocument& d) {
 
 void onTime(JsonDocument& d) {
   wall.set(d["h"] | 0, d["m"] | 0, d["s"] | 0);
-  const char* date = d["date"] | "";
-  if (strcmp(date, wall.date)) {
-    strlcpy(wall.date, date, sizeof wall.date);
-    ui::iv.all = true;
-  }
+  strlcpy(wall.date, d["date"] | "", sizeof wall.date);
 }
 
 void onScreen(JsonDocument& d) {
@@ -314,12 +282,13 @@ void onScreen(JsonDocument& d) {
   over = !strcmp(s, "clock") ? Override::Clock : !strcmp(s, "off") ? Override::Off
        : !strcmp(s, "test") ? Override::Test : Override::Auto;
   if (over == Override::Test) testUntil = millis() + 60000;
+  staticDirty = true;
 }
 
 void sendHi() {
   char s[120];
   snprintf(s, sizeof s, "{\"t\":\"hi\",\"v\":%d,\"w\":%d,\"h\":%d,\"art\":%d,\"bgw\":%d,\"bgh\":%d,\"btn\":%d}", FW_VERSION,
-           gfx::W, gfx::H, ui::ART_BIG, gfx::BG_W, gfx::BG_H, PIN_BUTTON >= 0 ? 1 : 0);
+           gfx::W, gfx::H, ui::ART_BIG, 0, 0, PIN_BUTTON >= 0 ? 1 : 0);   // no blurred background needed
   sendLine(s);
 }
 
@@ -328,7 +297,7 @@ void sendStatus() {
   snprintf(s, sizeof s,
            "{\"t\":\"st\",\"v\":%d,\"mode\":%d,\"scr\":\"%s\",\"id\":%lu,\"line\":%d,\"lines\":%u,\"pos\":%ld,"
            "\"play\":%d,\"heap\":%u,\"up\":%lu}",
-           FW_VERSION, (int)mode, overrideName(), (unsigned long)track.id, ui::scroll.cur, (unsigned)track.lines.size(),
+           FW_VERSION, (int)mode, overrideName(), (unsigned long)track.id, ui::curLine, (unsigned)track.lines.size(),
            (long)clk.now(), clk.playing ? 1 : 0, (unsigned)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
   sendLine(s);
 }
@@ -372,7 +341,7 @@ void pollLinks() {
         L.buf.clear();
         L.overflow = false;
       } else if (c != '\r' && !L.overflow) {
-        if (L.buf.size() < 12000) L.buf.push_back((char)c);
+        if (L.buf.size() < 8192) L.buf.push_back((char)c);
         else L.overflow = true;
       }
     }
@@ -391,6 +360,7 @@ void onButton(const char* a) {
   if (mode == Mode::Test) { over = Override::Auto; reportScreen(); return; }
   if (!strcmp(a, "long")) {          // screen off / on - works without the PC too
     over = over == Override::Off ? Override::Auto : Override::Off;
+    staticDirty = true;
     reportScreen();
     return;
   }
@@ -450,17 +420,16 @@ void setup() {
 #endif
   links[nLinks++].s = &USB_LINK;
 #endif
-  UART_LINK.setRxBufferSize(16384);
+  UART_LINK.setRxBufferSize(4096);
   UART_LINK.begin(LINK_BAUD);
   links[nLinks++].s = &UART_LINK;
   if (PIN_BUTTON >= 0) pinMode(PIN_BUTTON, INPUT_PULLUP);
 
   loadSettings();
   ui::computeMetrics();
-  bool ok = ui::beginFonts();
-  ok &= gfx::begin(ui::cfg.rotation, ui::cfg.invert, ui::cfg.bgr);
-  if (!ok) sendLine("{\"t\":\"log\",\"m\":\"display/font init failed (low memory?)\"}");
-  ui::drawBootScreen(FW_VERSION);
+  if (!gfx::begin(ui::cfg.rotation, ui::cfg.invert, ui::cfg.bgr))
+    sendLine("{\"t\":\"log\",\"m\":\"display init failed (low memory?)\"}");
+  ui::begin();
   bootAt = millis();
   sendHi();
 }
@@ -472,39 +441,40 @@ void loop() {
   const uint32_t now = millis();
   if (saveAt && (int32_t)(now - saveAt) >= 0) { saveAt = 0; saveSettings(); }
   if (over == Override::Test && (int32_t)(now - testUntil) >= 0) { over = Override::Auto; reportScreen(); }
-  if (!bgFresh && gfx::bgImgOk && track.id && (int32_t)(now - bgStaleAt) >= 0) {
-    gfx::bgImgOk = false;  // this song has no cover: don't keep the previous song's background
-    ui::invalidate();
-  }
-  if (mode == Mode::Boot && now - bootAt < 900) return;
 
+  static uint32_t lastFrame = 0;
+  if (now - lastFrame < 15) return;  // the frame itself takes ~30 ms at 40 MHz SPI
+  lastFrame = now;
+
+  if (mode == Mode::Boot) {
+    if (now - bootAt < BOOT_MS) {
+      ui::renderBoot(now - bootAt, FW_VERSION);
+      return;
+    }
+    mode = Mode::Wait;
+  }
   Mode m = wantedMode();
   if (m != mode) {
     mode = m;
-    ui::invalidate();
+    staticDirty = true;
   }
-
-  static uint32_t lastFrame = 0;
-  if (now - lastFrame < 15) return;  // ~60 fps cap
-  lastFrame = now;
-
-  const bool full = ui::screenAll;
-  ui::screenAll = false;
   switch (mode) {
     case Mode::Wait:
-      if (full || now - ui::lastWaitAnim >= 50) { ui::drawWaitScreen(full); ui::lastWaitAnim = now; }
-      break;
-    case Mode::Off:
-      if (full) ui::drawOff();
-      break;
-    case Mode::Test:
-      if (full) ui::drawTestScreen();
+      ui::renderWait();
       break;
     case Mode::Idle:
       ui::renderIdle(wall, track);
       break;
     case Mode::Track:
       ui::renderTrack(track, clk, seekJump);
+      break;
+    case Mode::Off:
+      if (staticDirty) ui::drawOff();
+      staticDirty = false;
+      break;
+    case Mode::Test:
+      if (staticDirty) ui::drawTestScreen();
+      staticDirty = false;
       break;
     default:
       break;

@@ -4,7 +4,11 @@ Shows the lyrics of whatever you're playing on your Windows PC, synced line by l
 on a 2.8" GMT028-05 (ST7789, 240×320) screen driven by an ESP32-S3 — with a control panel
 in your browser to fix the timing, pick the right lyrics and style the screen.
 
-![What the screen looks like](docs/preview.png)
+![The screen, animated](docs/preview.webp)
+
+![Screens: the dark style, the white style, the song title before the singing starts, lyrics only with large text, the clock in both styles](docs/preview.png)
+
+<sub>Both pictures are rendered from the firmware's own drawing code (`python tools/preview.py`).</sub>
 
 - Works with **any player Windows knows about**: Spotify, YouTube / YouTube Music in Chrome or Edge,
   Yandex Music, Apple Music, VLC…
@@ -12,8 +16,15 @@ in your browser to fix the timing, pick the right lyrics and style the screen.
   the control panel and **time them by tapping Space** while the song plays.
 - **Control panel** at <http://localhost:8765>: live lyrics, a timeline you drag to sync the lyrics,
   play / pause / skip, choose another version of the lyrics, screen settings.
-- The screen: blurred album-art background, karaoke fill on the line being sung, smooth scrolling,
-  a "lyrics only" layout with large text, and a clock when nothing plays.
+- **Two quiet styles**, nothing else on the screen but the words and the picture:
+  - **Dark** — a rose on black, and next to it the line being sung as a narrow justified column.
+  - **White** — a vinyl record turning with the cover as a picture disc, and the line in condensed
+    black letters.
+
+  In both, the words appear one by one, each fading in the moment it's sung.
+
+  Long lines come in short pages, long words get hyphenated, and the text never shakes or slides.
+- A "lyrics only" layout with large text, and a clock when nothing plays.
 - **BOOT button** on the board: click = play/pause, double-click = next song, hold = screen off/on.
 - Kazakh, Russian and English (plus most Latin-alphabet languages): Ә Ғ Қ Ң Ө Ұ Ү Һ І all included.
 
@@ -22,8 +33,8 @@ in your browser to fix the timing, pick the right lyrics and style the screen.
 ┌───────────────────────────────────────────────┐   USB    ┌──────────────────────┐
 │ Spotify / browser / …                         │  cable   │ firmware/            │
 │   └─ Windows media controls                   │ ───────▶ │   LyricsDisplay      │
-│        └─ pc/start.bat ─ LRCLIB               │  lyrics, │ draws & scrolls      │
-│             └─ control panel :8765 (browser)  │  timing  │ the lyrics           │
+│        └─ pc/start.bat ─ LRCLIB               │  lyrics, │ draws the lyrics     │
+│             └─ control panel :8765 (browser)  │  timing  │ as they're sung      │
 └───────────────────────────────────────────────┘ ◀─────── └──────────────────────┘
                                                    button
 ```
@@ -68,11 +79,11 @@ Install the **esp32 by Espressif Systems** board package (tested with 3.3.12) fr
    If it hangs at `Connecting......`: hold the **BOOT** button, press and release **RESET** (or RST/EN),
    then release BOOT, and upload again.
 
-After the upload the screen shows *"Lyrics Display"* for a moment, then *"Waiting for the PC app"*.
+After the upload the logo draws itself on the screen, then it shows *"Waiting for the PC app"*.
 
-> **Updating from the first version?** Upload the firmware again exactly like this. The new PC app still
-> works with the old firmware, but the screen settings, the new look and the BOOT button need the new one
-> (the control panel tells you which one is running).
+> **Updating?** Upload the firmware again exactly like this (the control panel's Device tab shows which
+> version runs: 4 has the Dark and White styles). The PC app works with older firmware too, but the screen
+> settings, the new look and the BOOT button need the new one.
 
 <details><summary>Same thing from a terminal (arduino-cli)</summary>
 
@@ -138,9 +149,11 @@ You can also drop `.lrc` files into `pc\lyrics\` yourself ([format](pc/lyrics/RE
 
 Control panel → **Screen** tab (the ESP32 remembers these, even without the PC):
 
-- **Background**: blurred cover, cover colour, or black.
-- **Layout**: cover + title + lyrics + progress, or **lyrics only** (more lines, readable from across the room).
-- **Text size** normal / large, lines centered / left, **karaoke fill** on / off.
+- **Style**: **Dark** (black; a rose on the right, the words beside it) or **White** (white; a turning
+  record with the cover as a picture disc). In both the words fade in one by one as they're sung.
+- **Picture**: shown, or **lyrics only** (bigger room for the words, readable from across the room).
+- **Text size** normal / large. **Words appear as they're sung** on / off (off: the whole line at once).
+- Before the singing starts and in long instrumental parts the screen shows the song's title and artist.
 - **When nothing plays**: clock or dark screen. 24-hour clock.
 - **Upside down**, **invert colours**, **swap red and blue** — fixes for the screen itself, with a colour test.
 
@@ -182,6 +195,7 @@ Add these to the `python lyrics_bridge.py` line in `start.bat`, or run them in a
 | Screen stays dark and the ESP32 stops responding once the display is wired | The display isn't getting power: use the `3V3` pin for VCC, not `5V`. |
 | Colours inverted, red/blue swapped, upside down | Control panel → Screen → *Colours look wrong?* (or `TFT_INVERT` / `TFT_BGR` / `TFT_ROTATION` in `config.h`) |
 | Random pixels or noise | Shorter or better jumper wires, then `TFT_SPI_FREQ 20000000` |
+| Animation looks a bit jerky | It runs at about 30 frames per second at the default 40 MHz. With short wires try `TFT_SPI_FREQ 80000000` in `config.h` (smoother); go back if the picture gets noisy. |
 | Stuck on "Waiting for the PC app" | Run `pc\start.bat`. It should print *ESP32 connected*. |
 | `COMx is busy` | Close the Arduino IDE Serial Monitor (only one program can use the port at a time) |
 | The control panel doesn't open | The app isn't running, or another program uses port 8765 (start.bat says so): use `--web-port 8780`. |
@@ -200,16 +214,21 @@ Add these to the `python lyrics_bridge.py` line in `start.bat`, or run them in a
   trusting the stale one (that used to make the lyrics jump ahead after a pause).
 - It looks up lyrics (`pc/lyrics` → `pc/cache` → LRCLIB), cleans up YouTube-style titles
   ("Artist - Song (Official Video)"), and sends everything to the ESP32 as JSON lines over USB:
-  the lyrics, a 96×96 cover, a 64×48 blurred background, and the playback position twice a second.
+  the lyrics, a 128×128 cover, and the playback position twice a second.
   Big messages are acknowledged by the ESP32 one at a time, because its USB driver silently drops data
   when its buffer is full. The protocol is described at the top of
   [`pc/lyricsdisplay/device.py`](pc/lyricsdisplay/device.py).
 - The control panel (`pc/web/`) is served by the same app and gets live updates from it.
-- **`firmware/LyricsDisplay`** keeps its own clock between position updates, finds the current line,
-  and draws the screen with [LovyanGFX](https://github.com/lovyan03/LovyanGFX) in 320×40 strips into two
-  small buffers, sending one to the display by DMA while drawing the other — no flicker, no PSRAM needed.
-  The blurred cover is stretched 5× and dithered while drawing. Text uses anti-aliased Noto Sans fonts
-  converted to LovyanGFX's VLW format and compiled into the firmware.
+- **`firmware/LyricsDisplay`** keeps its own clock between position updates, finds the current line, and
+  redraws the whole screen about 30 times a second: in 320×40 strips into two small buffers, sending one to
+  the display by DMA ([LovyanGFX](https://github.com/lovyan03/LovyanGFX)) while drawing the other — no
+  flicker, no PSRAM needed. The dark style's rose is a picture in flash (rendered once by
+  `tools/make_rose.py` from the classic parametric rose); the white style's record is drawn from scratch
+  every frame and the picture disc is the cover sampled at the record's angle. Text uses anti-aliased
+  Noto Sans fonts stored as 4-bit bitmaps in flash and drawn by the firmware's own renderer (`gfx.h`),
+  which also splits long words between syllables (Kazakh, Russian and English rules).
+- **`tools/screen_sim`** compiles that same drawing code on the PC, so `tools/preview.py` can render
+  the pictures above without hardware.
 
 ### Files
 
@@ -218,11 +237,12 @@ firmware/TftTest/         tiny sketch that only fills the screen with colours (h
 firmware/LyricsDisplay/   Arduino sketch
   config.h                pins and display settings  <- the file you may need to edit
   LyricsDisplay.ino       USB protocol, settings, BOOT button, which screen to show
-  ui.h                    the screens: layout, lyrics, karaoke, clock, toasts
-  gfx.h                   drawing basics: strips, backgrounds, text, icons
+  ui.h                    the screens and how they move: the two styles, lyric pages, clock, toasts
+  gfx.h                   drawing: strips, shapes, the record and picture disc, text, hyphenation
   display.h               LovyanGFX driver setup (ST7789, SPI)
   model.h                 song / lyrics / settings / clock data
   src/fonts/*.h           generated fonts
+  src/rose.h              the dark style's rose (generated)
 pc/
   start.bat               double-click to run
   Control panel.url       opens the control panel
@@ -232,20 +252,25 @@ pc/
   lyrics/                 your own .lrc files
   tests/                  python -m unittest discover tests
 tools/
-  make_fonts.py           TTF -> VLW fonts for the firmware (+ pc/font_charset.txt)
-  preview.py              renders docs/preview.png: the screen, without hardware
+  make_fonts.py           TTF -> bitmap fonts for the firmware (+ pc/font_charset.txt)
+  make_rose.py            renders the rose -> firmware/LyricsDisplay/src/rose.h
+  preview.py              renders docs/preview.png and .webp with the firmware's own code
+  screen_sim/             the firmware's drawing code running on the PC (used by preview.py)
   wiring_diagram.py       draws docs/wiring.png
   fonts/                  Noto Sans (SIL Open Font License, see OFL.txt)
 ```
 
 ### Customising
 
-- **Look:** most things are in the control panel. Layout sizes and colours are at the top of
-  `firmware/LyricsDisplay/ui.h`; animation timing and the default colour in `config.h`.
+- **Look:** most things are in the control panel. Layout sizes, colours and timings are in
+  `firmware/LyricsDisplay/ui.h` (`computeMetrics`); how early a new line comes up and the default colour
+  in `config.h`. The rose's colours, size and angle are at the top of `tools/make_rose.py` (run it, then
+  upload again).
 - **Fonts / more alphabets:** edit `FONTS` / `TEXT_CHARSET` in `tools/make_fonts.py`, then run
-  `python tools/make_fonts.py` and upload again. The fonts use about 545 KB of the 1.2 MB app space
-  (the whole firmware about 975 KB). Korean, Japanese or Chinese need a CJK font and much more flash.
-- **Preview changes without hardware:** `python tools/preview.py` (mirrors the firmware layout; keep them in sync).
+  `python tools/make_fonts.py` and upload again. The fonts use about 375 KB of the 1.2 MB app space
+  (the whole firmware about 790 KB). Korean, Japanese or Chinese need a CJK font and much more flash.
+- **Preview changes without hardware:** `python tools/preview.py` (add `--quick` to skip the animation). It needs
+  `g++` — MinGW-w64 on Windows ([winlibs.com](https://winlibs.com)) — because it runs the real firmware code.
 
 ## Credits
 

@@ -1,34 +1,58 @@
-// Drawing basics: colours, the strip renderer, backgrounds, text and small icons.
+// Drawing basics: a strip canvas, anti-aliased shapes, records, pictures and text.
 //
-// The screen is drawn in horizontal strips (320x40 px) into two small off-screen
-// buffers: while one strip is being sent to the display by DMA, the next one is
-// drawn. No PSRAM needed, and nothing ever flickers.
+// The screen is drawn in horizontal strips (320x40 px) into two small buffers: while one
+// strip is being sent to the display by DMA, the next one is drawn. Every frame is drawn
+// completely, about 30 times a second at 40 MHz SPI.
+//
+// Only `lcd` (display.h) is ESP32-specific, so this also compiles on a PC: tools/screen_sim
+// renders the previews in docs/ with exactly this code.
 #pragma once
 #include <math.h>
+#include <string.h>
+#ifdef LYRICS_HOST
+#include "host_display.h"
+#else
+#include <esp_heap_caps.h>
 #include "display.h"
+#endif
+
+// ---- Fonts (4-bit alpha bitmaps made by tools/make_fonts.py, kept in flash) ---------
+struct Glyph {
+  uint16_t code;      // Unicode code point
+  uint8_t w, h, adv;  // bitmap size, pen advance
+  int8_t dx, dy;      // bitmap left edge from the pen, top edge above the baseline
+  uint8_t pad;
+  uint32_t off;       // offset into the font's bits[]; rows are (w + 1) / 2 bytes
+};
+struct Font {
+  const Glyph* glyphs;
+  uint16_t count;
+  const uint8_t* bits;
+  uint8_t size;
+  int8_t ascent, descent;
+  uint8_t space;
+};
+#include "src/fonts/font_dark.h"
+#include "src/fonts/font_dark_l.h"
+#include "src/fonts/font_white.h"
+#include "src/fonts/font_white_l.h"
+#include "src/fonts/font_small.h"
+#include "src/fonts/font_clock.h"
 
 namespace gfx {
 
-using lgfx::textdatum_t;
-
 constexpr int W = 320, H = 240;
 constexpr int STRIP_H = 40;
-constexpr int BG_W = 64, BG_H = 48;   // the blurred cover the PC sends; stretched 5x
 
 struct RGB { uint8_t r, g, b; };
 constexpr RGB WHITE{255, 255, 255};
 constexpr RGB BLACK{0, 0, 0};
 
 static inline RGB rgb(uint32_t c) { return {uint8_t(c >> 16), uint8_t(c >> 8), uint8_t(c)}; }
-static inline uint32_t u32(RGB c) { return (uint32_t(c.r) << 16) | (uint32_t(c.g) << 8) | c.b; }
 static inline RGB mix(RGB a, RGB b, float t) {
   if (t <= 0) return a;
   if (t >= 1) return b;
   return {uint8_t(a.r + (b.r - a.r) * t), uint8_t(a.g + (b.g - a.g) * t), uint8_t(a.b + (b.b - a.b) * t)};
-}
-static inline RGB scale(RGB a, float k) {
-  auto s = [k](uint8_t v) { float x = v * k; return uint8_t(x > 255 ? 255 : x); };
-  return {s(a.r), s(a.g), s(a.b)};
 }
 static inline float luma(RGB c) { return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b; }
 static inline uint16_t to565(RGB c) { return ((c.r & 0xF8) << 8) | ((c.g & 0xFC) << 3) | (c.b >> 3); }
@@ -39,255 +63,358 @@ static inline float clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 static inline float smooth(float t) { t = clamp01(t); return t * t * (3 - 2 * t); }
 static inline float easeOut(float t) { t = clamp01(t); return 1 - (1 - t) * (1 - t) * (1 - t); }
 
-// ---- Hardware, fonts --------------------------------------------------------------
+// ---- The canvas: one strip of the screen, addressed in screen coordinates ---------
+struct Canvas {
+  uint16_t* buf;      // W x sh pixels, RGB565 with the bytes swapped (what the display wants)
+  int oy, sh;         // this strip covers screen rows [oy, oy + sh)
+  int x0, y0, x1, y1; // clip rectangle (screen coordinates, end exclusive)
+  void reset() { x0 = 0; y0 = oy; x1 = W; y1 = oy + sh; }
+  void clip(int ax0, int ay0, int ax1, int ay1) {  // intersects with the strip
+    x0 = ax0 < 0 ? 0 : ax0;
+    x1 = ax1 > W ? W : ax1;
+    y0 = ay0 < oy ? oy : ay0;
+    y1 = ay1 > oy + sh ? oy + sh : ay1;
+  }
+  bool hits(int ya, int yb) const { return yb > y0 && ya < y1; }   // do rows [ya, yb) show here?
+};
+
+static inline void unpack(uint16_t v, int& r, int& g, int& b) {
+  v = (v >> 8) | (v << 8);
+  int r5 = v >> 11, g6 = (v >> 5) & 63, b5 = v & 31;
+  r = (r5 << 3) | (r5 >> 2);
+  g = (g6 << 2) | (g6 >> 4);
+  b = (b5 << 3) | (b5 >> 2);
+}
+static inline uint16_t pack(int r, int g, int b) {
+  uint16_t v = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+  return (v >> 8) | (v << 8);
+}
+// a: 0..256
+static inline void blendPx(uint16_t* d, RGB c, int a) {
+  int r, g, b;
+  unpack(*d, r, g, b);
+  r += ((c.r - r) * a) >> 8;
+  g += ((c.g - g) * a) >> 8;
+  b += ((c.b - b) * a) >> 8;
+  *d = pack(r, g, b);
+}
+
+// ---- Anti-aliased shapes (positions may be fractional: smooth motion) --------------
+template <typename Cov>
+static void raster(Canvas& c, float bx0, float by0, float bx1, float by1, RGB col, float alpha, Cov&& cov) {
+  int xa = (int)floorf(bx0), xb = (int)ceilf(bx1), ya = (int)floorf(by0), yb = (int)ceilf(by1);
+  if (xa < c.x0) xa = c.x0;
+  if (xb > c.x1) xb = c.x1;
+  if (ya < c.y0) ya = c.y0;
+  if (yb > c.y1) yb = c.y1;
+  const float k = alpha * 256;
+  for (int y = ya; y < yb; y++) {
+    uint16_t* row = c.buf + (y - c.oy) * W;
+    for (int x = xa; x < xb; x++) {
+      float a = cov(x + 0.5f, y + 0.5f);
+      if (a <= 0) continue;
+      int ai = (int)(a * k);
+      if (ai > 0) blendPx(row + x, col, ai > 256 ? 256 : ai);
+    }
+  }
+}
+
+void fillRect(Canvas& c, float x, float y, float w, float h, RGB col, float alpha = 1) {
+  raster(c, x, y, x + w, y + h, col, alpha, [&](float px, float py) {
+    return clamp01(fminf(px - x + 0.5f, x + w - px + 0.5f)) * clamp01(fminf(py - y + 0.5f, y + h - py + 0.5f));
+  });
+}
+
+void fillRoundRect(Canvas& c, float x, float y, float w, float h, float r, RGB col, float alpha = 1) {
+  const float hx = w * 0.5f, hy = h * 0.5f, cx = x + hx, cy = y + hy;
+  r = fminf(r, fminf(hx, hy));
+  const float ix = hx - r, iy = hy - r;
+  raster(c, x - 1, y - 1, x + w + 1, y + h + 1, col, alpha, [&](float px, float py) {
+    float qx = fabsf(px - cx) - ix, qy = fabsf(py - cy) - iy;
+    float d = (qx > 0 && qy > 0) ? sqrtf(qx * qx + qy * qy) - r : fmaxf(qx, qy) - r;
+    return clamp01(0.5f - d);
+  });
+}
+
+void fillCircle(Canvas& c, float cx, float cy, float r, RGB col, float alpha = 1) {
+  raster(c, cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1, col, alpha, [&](float px, float py) {
+    float dx = px - cx, dy = py - cy;
+    return clamp01(r + 0.5f - sqrtf(dx * dx + dy * dy));
+  });
+}
+
+void line(Canvas& c, float ax, float ay, float bx, float by, float wd, RGB col, float alpha = 1) {
+  const float hw = wd * 0.5f, dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+  raster(c, fminf(ax, bx) - hw - 1, fminf(ay, by) - hw - 1, fmaxf(ax, bx) + hw + 1, fmaxf(ay, by) + hw + 1, col, alpha,
+         [&](float px, float py) {
+           float t = l2 > 0 ? clamp01(((px - ax) * dx + (py - ay) * dy) / l2) : 0;
+           float qx = ax + dx * t - px, qy = ay + dy * t - py;
+           return clamp01(hw + 0.5f - sqrtf(qx * qx + qy * qy));
+         });
+}
+
+// A square RGB565 picture (src: n x n, native byte order) at its own size, at a whole-pixel
+// position: a straight copy, blended only when fading.
+void pictureExact(Canvas& c, int x, int y, int n, const uint16_t* src, float alpha = 1) {
+  if (alpha <= 0) return;
+  const int xa = max(c.x0, x), xb = min(c.x1, x + n), ya = max(c.y0, y), yb = min(c.y1, y + n);
+  const int ai = int(clamp01(alpha) * 256);
+  for (int py = ya; py < yb; py++) {
+    const uint16_t* s = src + (py - y) * n;
+    uint16_t* row = c.buf + (py - c.oy) * W;
+    for (int px = xa; px < xb; px++) {
+      uint16_t v = s[px - x];
+      if (ai >= 256) row[px] = (v >> 8) | (v << 8);
+      else blendPx(row + px, from565(v), ai);
+    }
+  }
+}
+
+// A round piece of a square picture (src: n x n), turned by `angle` radians: a picture disc.
+void disc(Canvas& c, float cx, float cy, float r, const uint16_t* src, int n, float angle, float alpha = 1) {
+  if (alpha <= 0) return;
+  int xa = (int)(cx - r - 1), xb = (int)(cx + r) + 2, ya = (int)(cy - r - 1), yb = (int)(cy + r) + 2;
+  if (xa < c.x0) xa = c.x0;
+  if (xb > c.x1) xb = c.x1;
+  if (ya < c.y0) ya = c.y0;
+  if (yb > c.y1) yb = c.y1;
+  const float ca = cosf(angle), sa = sinf(angle), k = (n * 0.5f) / r, mid = n * 0.5f - 0.5f;
+  for (int y = ya; y < yb; y++) {
+    uint16_t* row = c.buf + (y - c.oy) * W;
+    float dy = y + 0.5f - cy;
+    for (int x = xa; x < xb; x++) {
+      float dx = x + 0.5f - cx, d = sqrtf(dx * dx + dy * dy);
+      float cov = clamp01(r + 0.5f - d) * alpha;
+      if (cov <= 0) continue;
+      float u = (ca * dx + sa * dy) * k + mid, v = (-sa * dx + ca * dy) * k + mid;
+      u = u < 0 ? 0 : (u > n - 1.001f ? n - 1.001f : u);
+      v = v < 0 ? 0 : (v > n - 1.001f ? n - 1.001f : v);
+      int u0 = (int)u, v0 = (int)v, fu = int((u - u0) * 256), fv = int((v - v0) * 256);
+      RGB p00 = from565(src[v0 * n + u0]), p01 = from565(src[v0 * n + u0 + 1]);
+      RGB p10 = from565(src[(v0 + 1) * n + u0]), p11 = from565(src[(v0 + 1) * n + u0 + 1]);
+      auto bil = [&](int a, int b, int cc, int dd) {
+        int top = a * (256 - fu) + b * fu, bot = cc * (256 - fu) + dd * fu;
+        return uint8_t((top * (256 - fv) + bot * fv) >> 16);
+      };
+      RGB p{bil(p00.r, p01.r, p10.r, p11.r), bil(p00.g, p01.g, p10.g, p11.g), bil(p00.b, p01.b, p10.b, p11.b)};
+      blendPx(row + x, p, int(cov * 256));
+    }
+  }
+}
+
+// A black vinyl record: fine grooves and two soft reflections (the reflections stay put
+// while the record turns, like on a real one). The label is drawn on top by the caller.
+void vinyl(Canvas& c, float cx, float cy, float r, float labelR, float alpha = 1) {
+  int xa = (int)(cx - r - 1), xb = (int)(cx + r) + 2, ya = (int)(cy - r - 1), yb = (int)(cy + r) + 2;
+  if (xa < c.x0) xa = c.x0;
+  if (xb > c.x1) xb = c.x1;
+  if (ya < c.y0) ya = c.y0;
+  if (yb > c.y1) yb = c.y1;
+  for (int y = ya; y < yb; y++) {
+    uint16_t* row = c.buf + (y - c.oy) * W;
+    float dy = y + 0.5f - cy;
+    for (int x = xa; x < xb; x++) {
+      float dx = x + 0.5f - cx, d2 = dx * dx + dy * dy, d = sqrtf(d2);
+      float cov = clamp01(r + 0.5f - d) * alpha;
+      if (cov <= 0) continue;
+      float v = 16;
+      if (d > labelR + 2 && d < r - 1.5f) {
+        v += 5 * cosf(d * 2.4f);                                    // grooves
+        float s = d2 > 1 ? (2 * dx * dy) / d2 : 0;                  // sin(2*angle): two lobes
+        v += 34 * s * s * s * s * (s > 0 ? 1 : 0.45f);              // reflections
+      }
+      if (d >= r - 1.5f) v = 30;                                    // the rim
+      uint8_t g = uint8_t(v > 255 ? 255 : v);
+      blendPx(row + x, RGB{g, g, uint8_t(g + 2 > 255 ? 255 : g + 2)}, int(cov * 256));
+    }
+  }
+}
+
+// ---- Text ------------------------------------------------------------------------------
+static inline uint32_t nextChar(const char*& s, const char* end) {
+  uint8_t c = (uint8_t)*s++;
+  if (c < 0x80) return c;
+  if ((c >> 5) == 6 && s < end) return ((c & 31) << 6) | (*s++ & 63);
+  if ((c >> 4) == 14 && s + 1 < end) {
+    uint32_t r = ((c & 15) << 12) | ((s[0] & 63) << 6) | (s[1] & 63);
+    s += 2;
+    return r;
+  }
+  while (s < end && ((uint8_t)*s & 0xC0) == 0x80) s++;  // 4-byte sequences / junk: skip
+  return 0xFFFD;
+}
+
+static const Glyph* glyphOf(const Font& f, uint32_t cp) {
+  int lo = 0, hi = f.count - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    uint16_t c = f.glyphs[mid].code;
+    if (c == cp) return &f.glyphs[mid];
+    if (c < cp) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return nullptr;
+}
+
+int textWidth(const Font& f, const char* s, int len = -1) {
+  if (len < 0) len = strlen(s);
+  const char* end = s + len;
+  int w = 0;
+  while (s < end) {
+    const Glyph* g = glyphOf(f, nextChar(s, end));
+    w += g ? g->adv : f.space;
+  }
+  return w;
+}
+
+int charCount(const char* s, int len) {   // characters (not bytes) in s
+  const char* end = s + len;
+  int n = 0;
+  while (s < end) {
+    nextChar(s, end);
+    n++;
+  }
+  return n;
+}
+
+// How many bytes of s fit into maxW pixels (at least one character).
+int fitBytes(const Font& f, const char* s, int len, int maxW) {
+  const char *p = s, *end = s + len;
+  int w = 0;
+  while (p < end) {
+    const char* q = p;
+    const Glyph* g = glyphOf(f, nextChar(q, end));
+    w += g ? g->adv : f.space;
+    if (w > maxW && p > s) break;
+    p = q;
+  }
+  return int(p - s);
+}
+
+// 0 not a letter, 1 consonant, 2 vowel, 3 й ь ъ (Latin, Cyrillic and the Kazakh letters)
+static int letterKind(uint32_t c) {
+  if (c < 0x80) {
+    c |= 32;
+    return c < 'a' || c > 'z' ? 0 : strchr("aeiouy", c) ? 2 : 1;
+  }
+  if (c >= 0xC0 && c < 0x100) {   // Latin-1 letters with accents
+    if (c == 0xD7 || c == 0xF7) return 0;
+    c |= 32;
+    return (c <= 0xE6 || (c >= 0xE8 && c <= 0xEF) || (c >= 0xF2 && c <= 0xF6) || (c >= 0xF8 && c <= 0xFD) || c == 0xFF) ? 2 : 1;
+  }
+  if (c >= 0x100 && c < 0x180) {  // Latin Extended-A
+    static const uint16_t vowels[][2] = {{0x100, 0x105}, {0x112, 0x11B}, {0x128, 0x131}, {0x14C, 0x153}, {0x168, 0x173}, {0x176, 0x178}};
+    for (auto& r : vowels) if (c >= r[0] && c <= r[1]) return 2;
+    return 1;
+  }
+  if (c >= 0x400 && c < 0x500) {  // Cyrillic, to lower case first
+    c = c < 0x410 ? c + 0x50 : c < 0x430 ? c + 0x20 : c >= 0x460 ? (c | 1) : c;
+    switch (c) {
+      case 0x439: case 0x44A: case 0x44C: return 3;                               // й ъ ь
+      case 0x430: case 0x435: case 0x438: case 0x43E: case 0x443: case 0x44B:     // а е и о у ы
+      case 0x44D: case 0x44E: case 0x44F: case 0x450: case 0x451: case 0x454:     // э ю я ѐ ё є
+      case 0x456: case 0x457: case 0x45D: case 0x4AF: case 0x4B1: case 0x4D9:     // і ї ѝ ү ұ ә
+      case 0x4E9: return 2;                                                       // ө
+      default: return 1;
+    }
+  }
+  return 0;
+}
+
+// A word wider than maxW gets split with a hyphen: how many bytes go before it. Between
+// syllables where it can (both parts keep a vowel and two letters, й ь ъ stay with the
+// letter before them), otherwise simply where the room ends.
+int splitWord(const Font& f, const char* s, int len, int maxW) {
+  const int fit = fitBytes(f, s, len, maxW - textWidth(f, "-", 1));
+  int at[64], kind[64], n = 0;
+  for (const char *p = s, *e = s + len; p < e && n < 64;) {
+    at[n] = int(p - s);
+    kind[n++] = letterKind(nextChar(p, e));
+  }
+  auto fine = [&](int a, int b) {   // two letters and a vowel in [a, b)
+    int letters = 0;
+    bool vowel = false;
+    for (int i = a; i < b; i++) letters += kind[i] > 0, vowel |= kind[i] == 2;
+    return letters >= 2 && vowel;
+  };
+  for (int i = n - 1; i >= 2; i--) {   // before character i; the rightmost that fits
+    if (at[i] > fit) continue;
+    const int a = kind[i - 1], b = kind[i], c = i + 1 < n ? kind[i + 1] : 0;
+    const bool syllable = s[at[i - 1]] == '-' || a == 3 || (a == 1 && b == 1) ||
+                          (a == 2 && b == 1 && c == 2) || (a == 2 && b == 2 && kind[i - 2] == 1);
+    if (syllable && b != 0 && b != 3 && fine(0, i) && fine(i, n)) return at[i];
+  }
+  return fit;
+}
+
+static void blitGlyph(Canvas& c, const Font& f, const Glyph* g, int gx, int gy, RGB col, int alpha) {
+  int xa = gx < c.x0 ? c.x0 : gx, xb = gx + g->w > c.x1 ? c.x1 : gx + g->w;
+  int ya = gy < c.y0 ? c.y0 : gy, yb = gy + g->h > c.y1 ? c.y1 : gy + g->h;
+  if (xa >= xb || ya >= yb) return;
+  const int rowBytes = (g->w + 1) / 2;
+  const uint8_t* bm = f.bits + g->off;
+  for (int y = ya; y < yb; y++) {
+    const uint8_t* src = bm + (y - gy) * rowBytes;
+    uint16_t* dst = c.buf + (y - c.oy) * W;
+    for (int x = xa; x < xb; x++) {
+      int i = x - gx;
+      int a4 = (src[i >> 1] >> ((i & 1) ? 0 : 4)) & 15;
+      if (!a4) continue;
+      int a = (a4 * 17 * alpha) >> 8;   // 0..255 * alpha(0..256) -> 0..255
+      if (a > 0) blendPx(dst + x, col, a + (a >> 7));
+    }
+  }
+}
+
+// Draws len bytes of s with the pen starting at x; returns where the pen ends up.
+int drawText(Canvas& c, const Font& f, const char* s, int len, int x, int baseline, RGB col, float alpha = 1) {
+  if (len < 0) len = strlen(s);
+  if (alpha <= 0.004f || baseline - f.ascent >= c.y1 || baseline + f.descent < c.y0) return x;
+  const int ai = int(clamp01(alpha) * 256);
+  const char* end = s + len;
+  while (s < end) {
+    const Glyph* g = glyphOf(f, nextChar(s, end));
+    if (!g) { x += f.space; continue; }
+    if (g->w && x + g->dx < c.x1 && x + g->dx + g->w > c.x0) blitGlyph(c, f, g, x + g->dx, baseline - g->dy, col, ai);
+    x += g->adv;
+  }
+  return x;
+}
+
+enum Align : uint8_t { LEFT, CENTER, RIGHT };
+void text(Canvas& c, const Font& f, const char* s, int x, int baseline, RGB col, float alpha = 1, Align al = LEFT) {
+  if (baseline - f.ascent >= c.y1 || baseline + f.descent < c.y0) return;   // not in this strip
+  int len = strlen(s);
+  if (al != LEFT) x -= al == CENTER ? textWidth(f, s, len) / 2 : textWidth(f, s, len);
+  drawText(c, f, s, len, x, baseline, col, alpha);
+}
+
+// ---- Strips and the display --------------------------------------------------------------
 LGFX lcd;
-LGFX_Sprite strips[2] = {LGFX_Sprite(&lcd), LGFX_Sprite(&lcd)};
+uint16_t* stripBuf[2] = {nullptr, nullptr};
 int stripIdx = 0;
-bool stripsOk = false;
+uint16_t bgFill = 0;   // the background colour, RGB565 with the bytes swapped
 
-// ---- Backgrounds ---------------------------------------------------------------------
-// Gradient: a vertical gradient, ordered-dithered. Image: the blurred cover from the PC,
-// stretched 5x with bilinear filtering and dithered while drawing. Black: black.
-enum class Bg : uint8_t { Gradient, Image, Black };
-Bg bgKind = Bg::Gradient;
-RGB bgRow[H];                  // average background colour of each screen row (text colours mix with it)
-uint16_t gradPat[H][4];        // gradient: dithered RGB565 (byte-swapped) per row, per x&3
-uint16_t bgImg[BG_W * BG_H];   // the cover background as received (RGB565)
-uint8_t bgR[BG_H][BG_W], bgG[BG_H][BG_W], bgB[BG_H][BG_W];
-bool bgImgOk = false;
-
-static const uint8_t BAYER4[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-
-void setGradient(RGB top, RGB bot) {
-  bgKind = Bg::Gradient;
-  for (int y = 0; y < H; y++) {
-    float t = y / float(H - 1);
-    float r = top.r + (bot.r - top.r) * t, g = top.g + (bot.g - top.g) * t, b = top.b + (bot.b - top.b) * t;
-    bgRow[y] = {uint8_t(r), uint8_t(g), uint8_t(b)};
-    for (int i = 0; i < 4; i++) {
-      float d = (BAYER4[y & 3][i] + 0.5f) / 16.0f;
-      int r5 = min(31, int(r * 31.0f / 255.0f + d));
-      int g6 = min(63, int(g * 63.0f / 255.0f + d));
-      int b5 = min(31, int(b * 31.0f / 255.0f + d));
-      uint16_t c = (r5 << 11) | (g6 << 5) | b5;
-      gradPat[y][i] = (c >> 8) | (c << 8);
-    }
-  }
+void setBackground(RGB c) {
+  uint16_t v = to565(c);
+  bgFill = (v >> 8) | (v << 8);
 }
 
-void setBlack() {
-  bgKind = Bg::Black;
-  for (int y = 0; y < H; y++) bgRow[y] = BLACK;
-}
-
-// Source row position of screen row y, in 1/256 units: (y + 0.5) / 5 - 0.5
-static inline void bgRows(int y, int& a, int& b, int& f) {
-  int v = ((2 * y + 1) * 256) / 10 - 128;
-  int v0 = v >= 0 ? v >> 8 : -1;
-  f = v - v0 * 256;
-  a = v0 < 0 ? 0 : (v0 >= BG_H ? BG_H - 1 : v0);
-  b = v0 + 1 >= BG_H ? BG_H - 1 : (v0 + 1 < 0 ? 0 : v0 + 1);
-}
-
-// Call once bgImg has been completely received. (A new background arrives in pieces
-// while the previous one is still on screen, so drawing never reads bgImg itself.)
-void unpackImage() {
-  for (int i = 0; i < BG_W * BG_H; i++) {
-    RGB c = from565(bgImg[i]);
-    bgR[i / BG_W][i % BG_W] = c.r;
-    bgG[i / BG_W][i % BG_W] = c.g;
-    bgB[i / BG_W][i % BG_W] = c.b;
-  }
-}
-
-// Draw with the unpacked cover background from now on.
-void useImage() {
-  for (int y = 0; y < H; y++) {
-    int a, b, f;
-    bgRows(y, a, b, f);
-    uint32_t sr = 0, sg = 0, sb = 0;
-    for (int x = 0; x < BG_W; x++) {
-      sr += bgR[a][x] * (256 - f) + bgR[b][x] * f;
-      sg += bgG[a][x] * (256 - f) + bgG[b][x] * f;
-      sb += bgB[a][x] * (256 - f) + bgB[b][x] * f;
-    }
-    bgRow[y] = {uint8_t(sr / (256 * BG_W)), uint8_t(sg / (256 * BG_W)), uint8_t(sb / (256 * BG_W))};
-  }
-  bgKind = Bg::Image;
-}
-
-static inline RGB bgAt(int y) { return bgRow[y < 0 ? 0 : (y >= H ? H - 1 : y)]; }
-
-// Stretch the 64x48 cover background over a strip: bilinear, then ordered dither to RGB565.
-// Colours are kept as 5/6/5-bit levels << 11 so the dither is just "add a threshold, shift".
-static void fillImage(uint16_t* buf, int sy, int sh) {
-  static int32_t cr[BG_W], cg[BG_W], cb[BG_W];
-  for (int r = 0; r < sh; r++) {
-    int y = sy + r, a, b, f;
-    bgRows(y, a, b, f);
-    for (int i = 0; i < BG_W; i++) {
-      cr[i] = ((bgR[a][i] * (256 - f) + bgR[b][i] * f) * 3983) >> 12;   // * 31*2048/65280
-      cg[i] = ((bgG[a][i] * (256 - f) + bgG[b][i] * f) * 8096) >> 12;   // * 63*2048/65280
-      cb[i] = ((bgB[a][i] * (256 - f) + bgB[b][i] * f) * 3983) >> 12;
-    }
-    const uint8_t* bay = BAYER4[y & 3];
-    uint16_t* row = buf + r * W;
-    auto put = [&](int x, int32_t R, int32_t G, int32_t B) {
-      int32_t t = (bay[x & 3] * 2 + 1) * 64;
-      uint16_t c = uint16_t((((R + t) >> 11) << 11) | (((G + t) >> 11) << 5) | ((B + t) >> 11));
-      row[x] = (c >> 8) | (c << 8);
-    };
-    put(0, cr[0], cg[0], cb[0]);
-    put(1, cr[0], cg[0], cb[0]);
-    for (int i = 0; i < BG_W - 1; i++) {     // source pixel i is centred on screen x = 5i + 2
-      int32_t R = cr[i], G = cg[i], B = cb[i];
-      int32_t dR = (cr[i + 1] - R) / 5, dG = (cg[i + 1] - G) / 5, dB = (cb[i + 1] - B) / 5;
-      for (int k = 0, x = 5 * i + 2; k < 5; k++, x++) {
-        put(x, R, G, B);
-        R += dR; G += dG; B += dB;
-      }
-    }
-    for (int x = 5 * (BG_W - 1) + 2; x < W; x++) put(x, cr[BG_W - 1], cg[BG_W - 1], cb[BG_W - 1]);
-  }
-}
-
-void fillBg(LGFX_Sprite& s, int sy, int sh) {
-  uint16_t* buf = (uint16_t*)s.getBuffer();
-  if (bgKind == Bg::Image) {
-    fillImage(buf, sy, sh);
-  } else if (bgKind == Bg::Black) {
-    memset(buf, 0, W * sh * 2);
-  } else {
-    for (int r = 0; r < sh; r++) {
-      const uint16_t* p = gradPat[sy + r];
-      uint16_t* row = buf + r * W;
-      for (int x = 0; x < W; x += 4) {
-        row[x] = p[0]; row[x + 1] = p[1]; row[x + 2] = p[2]; row[x + 3] = p[3];
-      }
-    }
-  }
-}
-
-// Draw a region of the screen strip by strip. draw(sprite, stripTopY, stripHeight)
-// draws in screen coordinates shifted by -stripTopY.
+// Draw a whole frame: draw(canvas) is called for each strip after it's filled with the background.
 template <typename F>
-void renderRegion(int y0, int h, F&& draw) {
-  if (!stripsOk || h <= 0) return;
-  if (y0 < 0) { h += y0; y0 = 0; }
-  if (y0 + h > H) h = H - y0;
+void renderFrame(F&& draw) {
+  if (!stripBuf[0] || !stripBuf[1]) return;
   lcd.startWrite();
-  for (int sy = y0; sy < y0 + h; sy += STRIP_H) {
-    int sh = min(STRIP_H, y0 + h - sy);
-    LGFX_Sprite& s = strips[stripIdx];
+  for (int sy = 0; sy < H; sy += STRIP_H) {
+    uint16_t* buf = stripBuf[stripIdx];
     stripIdx ^= 1;
-    s.setClipRect(0, 0, W, sh);
-    fillBg(s, sy, sh);
-    draw(s, sy, sh);
-    s.clearClipRect();
-    lcd.pushImageDMA(0, sy, W, sh, (const lgfx::swap565_t*)s.getBuffer());
+    for (int i = 0; i < W * STRIP_H; i++) buf[i] = bgFill;
+    Canvas c{buf, sy, STRIP_H, 0, 0, 0, 0};
+    c.reset();
+    draw(c);
+    lcd.pushImageDMA(0, sy, W, STRIP_H, (const lgfx::swap565_t*)buf);
   }
   lcd.endWrite();
-}
-
-// Clip to screen rows [y0, y1) and columns [x0, x1) inside a strip that starts at screen row oy.
-static inline void clipTo(LGFX_Sprite& s, int oy, int sh, int x0, int y0, int x1, int y1) {
-  int a = max(0, y0 - oy), b = min(sh, y1 - oy);
-  x0 = max(0, x0);
-  x1 = min(W, x1);
-  if (b <= a || x1 <= x0) s.setClipRect(0, 0, 0, 0);
-  else s.setClipRect(x0, a, x1 - x0, b - a);
-}
-
-// ---- Text --------------------------------------------------------------------------
-lgfx::PointerWrapper wLyrics, wLyricsL, wTitle, wSmall, wClock;
-lgfx::VLWfont fLyrics, fLyricsL, fTitle, fSmall, fClock;
-
-void text(LGFX_Sprite& s, const lgfx::IFont* f, const char* str, int x, int y, RGB c,
-          textdatum_t datum = textdatum_t::baseline_left) {
-  s.setFont(f);
-  s.setTextDatum(datum);
-  s.setTextColor(u32(c));  // foreground only = anti-aliased over the background
-  s.drawString(str, x, y);
-}
-
-int textW(const lgfx::IFont* f, const char* str) { return lcd.textWidth(str, f); }
-
-// ---- Icons ---------------------------------------------------------------------------
-void noteIcon(LGFX_Sprite& s, int cx, int cy, int sz, RGB c) {
-  // An eighth note: head, stem and flag.
-  int hr = max(2, sz * 22 / 100);
-  int hx = cx - sz / 5, hy = cy + sz * 28 / 100;
-  s.fillSmoothCircle(hx, hy, hr, u32(c));
-  int sx = hx + hr - 1;
-  s.fillRect(sx - 1, cy - sz * 42 / 100, max(2, sz / 10), hy - (cy - sz * 42 / 100), u32(c));
-  s.drawWideLine(sx, cy - sz * 42 / 100, sx + sz * 30 / 100, cy - sz * 15 / 100, max(1.0f, sz / 14.0f), u32(c));
-}
-
-void pauseIcon(LGFX_Sprite& s, int cx, int cy, int h, RGB c) {
-  int bw = max(2, h / 3);
-  s.fillRect(cx - bw - 1, cy - h / 2, bw, h, u32(c));
-  s.fillRect(cx + 1, cy - h / 2, bw, h, u32(c));
-}
-
-// Three dots; `progress` 0..1 lights them up one after another; they breathe while `alive`.
-void dots(LGFX_Sprite& s, int cx, int cy, float progress, RGB dim, RGB lit, bool alive = true) {
-  float breathe = alive ? 0.5f + 0.5f * sinf(millis() * 0.0042f) : 0.5f;
-  for (int k = 0; k < 3; k++) {
-    float on = clamp01(progress * 3.0f - k);
-    float r = 3.6f + (on > 0 && on < 1 ? 1.2f * breathe : (on >= 1 ? 1.0f : 0.4f * breathe));
-    s.fillSmoothCircle(cx + (k - 1) * 15, cy, (int)lroundf(r), u32(mix(dim, lit, on)));
-  }
-}
-
-// A square picture (RGB565, size x size) with rounded corners, anti-aliased against the background.
-void picture(LGFX_Sprite& s, int oy, int sh, int x0, int y0, int size, const uint16_t* px, int radius) {
-  uint16_t* buf = (uint16_t*)s.getBuffer();
-  for (int yy = 0; yy < size; yy++) {
-    int y = y0 + yy - oy;
-    if (y < 0 || y >= sh) continue;
-    for (int xx = 0; xx < size; xx++) {
-      int x = x0 + xx;
-      if (x < 0 || x >= W) continue;
-      float cov = 1;
-      int cx = xx < radius ? radius - xx : (xx >= size - radius ? xx - (size - 1 - radius) : 0);
-      int cy = yy < radius ? radius - yy : (yy >= size - radius ? yy - (size - 1 - radius) : 0);
-      if (cx && cy) {
-        float dx = cx - 0.5f, dy = cy - 0.5f;
-        cov = clamp01(radius - sqrtf(dx * dx + dy * dy) + 0.5f);
-        if (cov <= 0) continue;
-      }
-      uint16_t p = px[yy * size + xx];
-      if (cov < 1) {
-        uint16_t under = buf[y * W + x];
-        under = (under >> 8) | (under << 8);
-        p = to565(mix(from565(under), from565(p), cov));
-      }
-      buf[y * W + x] = (p >> 8) | (p << 8);
-    }
-  }
-}
-
-// Soft dark halo under a picture: darkens what's already drawn, fading out over `spread` px.
-void shadow(LGFX_Sprite& s, int oy, int sh, int x0, int y0, int size, int radius, int spread, float strength) {
-  uint16_t* buf = (uint16_t*)s.getBuffer();
-  const int drop = spread / 3;                       // light comes from above
-  const float half = size * 0.5f, cx = x0 + half, cy = y0 + drop + half, in = half - radius;
-  for (int y = y0 + drop - spread; y < y0 + drop + size + spread; y++) {
-    int ly = y - oy;
-    if (ly < 0 || ly >= sh) continue;
-    for (int x = x0 - spread; x < x0 + size + spread; x++) {
-      if (x < 0 || x >= W) continue;
-      float qx = fabsf(x + 0.5f - cx) - in, qy = fabsf(y + 0.5f - cy) - in;
-      float ox = qx > 0 ? qx : 0, oy2 = qy > 0 ? qy : 0;
-      float d = sqrtf(ox * ox + oy2 * oy2) + fminf(fmaxf(qx, qy), 0.0f) - radius;   // distance to the rounded square
-      float a = strength * (1 - smooth(d / spread));
-      if (a <= 0.01f) continue;
-      uint16_t p = buf[ly * W + x];
-      p = (p >> 8) | (p << 8);
-      p = to565(scale(from565(p), 1 - a));
-      buf[ly * W + x] = (p >> 8) | (p << 8);
-    }
-  }
 }
 
 bool begin(uint8_t rotation, bool invert, bool bgr) {
@@ -295,14 +422,15 @@ bool begin(uint8_t rotation, bool invert, bool bgr) {
   lcd.setRotation(rotation);
   lcd.invertDisplay(invert);
   lcd.setBgr(bgr);
-  lcd.fillScreen(TFT_BLACK);
-  stripsOk = true;
-  for (auto& s : strips) {
-    s.setColorDepth(16);
-    s.setPsram(false);
-    stripsOk &= s.createSprite(W, STRIP_H) != nullptr;
+  lcd.fillScreen(0);
+  for (auto& b : stripBuf) {
+#ifdef LYRICS_HOST
+    b = (uint16_t*)malloc(W * STRIP_H * 2);
+#else
+    b = (uint16_t*)heap_caps_malloc(W * STRIP_H * 2, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+#endif
   }
-  return stripsOk;
+  return stripBuf[0] && stripBuf[1];
 }
 
 }  // namespace gfx

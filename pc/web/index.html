@@ -127,17 +127,16 @@
     <!-- Screen look -->
     <div class="tabpanel" role="tabpanel" id="tab-screen" hidden>
       <div class="field">
-        <div class="field-label">Background</div>
-        <div class="themes" role="radiogroup" aria-label="Background">
-          <button type="button" role="radio" class="theme" data-set="display.theme" data-value="cover"><span class="theme-swatch theme-swatch--cover"></span>Blurred cover</button>
-          <button type="button" role="radio" class="theme" data-set="display.theme" data-value="gradient"><span class="theme-swatch theme-swatch--gradient"></span>Cover colour</button>
-          <button type="button" role="radio" class="theme" data-set="display.theme" data-value="black"><span class="theme-swatch theme-swatch--black"></span>Black</button>
+        <div class="field-label">Style</div>
+        <div class="themes" role="radiogroup" aria-label="Style">
+          <button type="button" role="radio" class="theme" data-set="display.theme" data-value="dark"><span class="theme-swatch theme-swatch--dark"><i></i><i></i><i></i><b></b></span>Dark <em>a rose on black, the words beside it</em></button>
+          <button type="button" role="radio" class="theme" data-set="display.theme" data-value="white"><span class="theme-swatch theme-swatch--white"><b></b><i></i><i></i></span>White <em>a turning record with the cover on it</em></button>
         </div>
       </div>
       <div class="field field--row">
-        <div class="field-label">Layout</div>
+        <div class="field-label">Picture</div>
         <div class="seg" role="radiogroup">
-          <button type="button" role="radio" data-set="display.layout" data-value="full">Cover + lyrics</button>
+          <button type="button" role="radio" data-set="display.layout" data-value="full">Shown</button>
           <button type="button" role="radio" data-set="display.layout" data-value="lyrics">Lyrics only</button>
         </div>
       </div>
@@ -148,14 +147,7 @@
           <button type="button" role="radio" data-set="display.size" data-value="large">Large</button>
         </div>
       </div>
-      <div class="field field--row">
-        <div class="field-label">Lines</div>
-        <div class="seg" role="radiogroup">
-          <button type="button" role="radio" data-set="display.align" data-value="center">Centered</button>
-          <button type="button" role="radio" data-set="display.align" data-value="left">Left</button>
-        </div>
-      </div>
-      <label class="toggle"><input type="checkbox" data-set="display.karaoke"><span>Fill the current line as it's sung</span></label>
+      <label class="toggle"><input type="checkbox" data-set="display.karaoke"><span>Words appear one by one as they're sung <em>(off: the whole line at once)</em></span></label>
       <div class="field field--row">
         <div class="field-label">When nothing plays</div>
         <div class="seg" role="radiogroup">

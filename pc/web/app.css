@@ -154,9 +154,7 @@ kbd {
   -webkit-background-clip: text; background-clip: text; color: transparent;
 }
 .lyrics.paused .line.cur .txt { opacity: .75; }
-.lyrics.align-left .line { text-align: left; transform-origin: left center; }
 .line.gap { height: 44px; display: grid; place-items: center; }
-.lyrics.align-left .line.gap { place-items: center start; }
 .dots { display: inline-flex; gap: 9px; }
 .dots i { width: 9px; height: 9px; border-radius: 50%; background: rgb(242 243 248 / .25); transition: background .2s, transform .2s; }
 .line.cur .dots i.on { background: var(--text); transform: scale(1.15); }
@@ -265,19 +263,35 @@ kbd {
 .field { display: grid; gap: 8px; }
 .field--row { grid-template-columns: 1fr auto; align-items: center; }
 .field-label { font-weight: 600; font-size: 13px; }
-.themes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.themes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .theme {
-  display: grid; gap: 8px; padding: 8px 8px 10px; border-radius: 12px; border: 1px solid var(--rule);
+  display: grid; gap: 6px; padding: 8px 8px 10px; border-radius: 12px; border: 1px solid var(--rule);
   background: var(--panel-2); color: var(--muted); font-size: 12px; font-weight: 600; text-align: center;
 }
+.theme em { display: block; font-style: normal; font-weight: 400; font-size: 11px; }
 .theme[aria-checked="true"] { border-color: var(--text); color: var(--text); }
-.theme-swatch { height: 52px; border-radius: 8px; display: block; position: relative; overflow: hidden; }
-.theme-swatch::after {   /* a tiny "lyric line" on each preview */
-  content: ""; position: absolute; left: 22%; right: 22%; top: 44%; height: 5px; border-radius: 3px; background: rgb(255 255 255 / .9);
+/* tiny pictures of the two styles, laid out like the 320x240 screen at 0.3x: <b> is the rose / record, <i> rows of text */
+.theme-swatch { width: 96px; height: 72px; margin: 0 auto; border-radius: 6px; display: block; position: relative; overflow: hidden; }
+.theme-swatch b, .theme-swatch i { position: absolute; display: block; }
+.theme-swatch i { height: 3px; border-radius: 2px; }
+.theme-swatch--dark { background: #000; box-shadow: inset 0 0 0 1px var(--rule); }
+.theme-swatch--dark b { left: 52px; top: 18px; width: 36px; height: 36px; background: url(rose.png) center / contain no-repeat; }
+.theme-swatch--dark i { left: 8px; background: #fff; }
+.theme-swatch--dark i:nth-of-type(1) { top: 19px; width: 34px; background: linear-gradient(90deg, #fff 0 40%, transparent 40% 62%, #fff 62%); }
+.theme-swatch--dark i:nth-of-type(2) { top: 26px; width: 26px; }
+.theme-swatch--dark i:nth-of-type(3) { top: 33px; width: 15px; opacity: .45; }
+.theme-swatch--white { background: #fff; }
+.theme-swatch--white b {
+  left: 5px; top: 25px; width: 22px; height: 22px; border-radius: 50%;
+  background: radial-gradient(circle closest-side, #fff 0 9%, color-mix(in srgb, var(--accent) 60%, #fff) 10% 33%, #141416 34%);
 }
-.theme-swatch--cover { background: radial-gradient(circle at 30% 30%, color-mix(in srgb, var(--accent) 80%, #fff 0%), transparent 60%), radial-gradient(circle at 80% 70%, #2a6f8f, transparent 55%), #15121f; filter: saturate(1.2); }
-.theme-swatch--gradient { background: linear-gradient(color-mix(in srgb, var(--accent) 45%, #000), color-mix(in srgb, var(--accent) 10%, #000)); }
-.theme-swatch--black { background: #000; box-shadow: inset 0 0 0 1px var(--rule); }
+.theme-swatch--white b::after {   /* the cover as a picture disc */
+  content: ""; position: absolute; left: 12px; top: 0; width: 22px; height: 22px; border-radius: 50%;
+  background: conic-gradient(from 30deg, var(--accent), color-mix(in srgb, var(--accent) 45%, #ffb35c), var(--accent));
+}
+.theme-swatch--white i { background: #18181b; }
+.theme-swatch--white i:nth-of-type(1) { left: 52px; width: 32px; top: 31px; }
+.theme-swatch--white i:nth-of-type(2) { left: 60px; width: 16px; top: 38px; }
 
 .toggle { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; font-size: 13.5px; }
 .toggle em { color: var(--muted); font-style: normal; }
@@ -383,7 +397,6 @@ select {
   .tap { grid-column: 1 / -1; grid-row: 1; min-width: 0; max-width: none; }
   .nudges:first-child { justify-content: flex-start; }
   .nudges:last-child { justify-content: flex-end; }
-  .themes { grid-template-columns: 1fr 1fr 1fr; }
 }
 @media (prefers-reduced-motion: reduce) {
   .lyrics-inner, .line, .ambient img, .toast, .tap { transition: none; }
